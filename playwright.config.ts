@@ -27,6 +27,10 @@ export default defineConfig({
   },
   projects: [
     {
+      name: "smoke",
+      testMatch: /smoke-tests\.spec\.ts/,
+    },
+    {
       name: "chromium",
       use: { ...devices["Desktop Chrome"] },
     },

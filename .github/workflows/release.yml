@@ -78,6 +78,30 @@ jobs:
           cd contracts/target/wasm32-unknown-unknown/release
           tar -czf soroban-contracts-${{ needs.create-release.outputs.version }}.tar.gz *.wasm
 
+      - name: Create contracts checksum
+        run: |
+          cd contracts/target/wasm32-unknown-unknown/release
+          sha256sum soroban-contracts-${{ needs.create-release.outputs.version }}.tar.gz > soroban-contracts-${{ needs.create-release.outputs.version }}.tar.gz.sha256
+
+      - name: Create build metadata
+        run: |
+          VERSION="${{ needs.create-release.outputs.version }}"
+          RUST_VERSION="$(rustc --version)"
+          NODE_VERSION="$(node --version)"
+          cat > build-metadata-${VERSION}.json <<EOF
+          {
+            "version": "${VERSION}",
+            "git_sha": "${GITHUB_SHA}",
+            "build_ref": "${GITHUB_REF}",
+            "build_workflow": "${GITHUB_WORKFLOW}",
+            "build_run_id": "${GITHUB_RUN_ID}",
+            "build_run_number": "${GITHUB_RUN_NUMBER}",
+            "build_run_attempt": "${GITHUB_RUN_ATTEMPT}",
+            "node_version": "${NODE_VERSION}",
+            "rust_version": "${RUST_VERSION}"
+          }
+          EOF
+
       - name: Upload contracts to release
         uses: actions/upload-release-asset@v1
         env:
@@ -87,6 +111,26 @@ jobs:
           asset_path: contracts/target/wasm32-unknown-unknown/release/soroban-contracts-${{ needs.create-release.outputs.version }}.tar.gz
           asset_name: soroban-contracts-${{ needs.create-release.outputs.version }}.tar.gz
           asset_content_type: application/gzip
+
+      - name: Upload contracts checksum
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ needs.create-release.outputs.upload_url }}
+          asset_path: contracts/target/wasm32-unknown-unknown/release/soroban-contracts-${{ needs.create-release.outputs.version }}.tar.gz.sha256
+          asset_name: soroban-contracts-${{ needs.create-release.outputs.version }}.tar.gz.sha256
+          asset_content_type: text/plain
+
+      - name: Upload build metadata
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ needs.create-release.outputs.upload_url }}
+          asset_path: build-metadata-${{ needs.create-release.outputs.version }}.json
+          asset_name: build-metadata-${{ needs.create-release.outputs.version }}.json
+          asset_content_type: application/json
 
   build-and-publish-images:
     name: Build and Publish Release Images

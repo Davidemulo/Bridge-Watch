@@ -120,7 +120,7 @@ jobs:
           fi
           export SUMMARY_JSON="load-tests/results/summary.json"
           export SUMMARY_TXT="load-tests/results/summary.txt"
-          k6 run load-tests/scenarios/api-load.js
+          k6 run load-tests/scenarios.js
 
       - name: Generate load report
         continue-on-error: true

@@ -2,12 +2,13 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   createApiKey,
   extendApiKey,
+  listApiKeyTemplates,
   listApiKeys,
   revokeApiKey,
   rotateApiKey,
 } from "../services/api";
 import { useLocalStorageState } from "../hooks/useLocalStorageState";
-import type { ApiKeyRecord } from "../types";
+import type { ApiKeyRecord, ApiKeyScopeTemplate } from "../types";
 
 const AVAILABLE_SCOPES = [
   "admin:api-keys",
@@ -20,6 +21,8 @@ const DEFAULT_FORM = {
   scopes: ["jobs:read", "jobs:trigger"],
   rateLimitPerMinute: 120,
   expiresInDays: 30,
+  enableOAuth: false,
+  template: "",
 };
 
 export default function ApiKeys() {
@@ -29,9 +32,15 @@ export default function ApiKeys() {
   );
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [generatedKey, setGeneratedKey] = useState<string | null>(null);
+  const [revokeCandidate, setRevokeCandidate] = useState<{ id: string; name: string } | null>(null);
+  const [copyStatus, setCopyStatus] = useState<string | null>(null);
+  const [generatedClientId, setGeneratedClientId] = useState<string | null>(null);
+  const [generatedClientSecret, setGeneratedClientSecret] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState(DEFAULT_FORM);
+  const [templates, setTemplates] = useState<ApiKeyScopeTemplate[]>([]);
+  const [selectedTemplate, setSelectedTemplate] = useState("");
 
   const activeCount = useMemo(
     () => keys.filter((key) => !key.revokedAt).length,
@@ -60,7 +69,31 @@ export default function ApiKeys() {
 
   useEffect(() => {
     void loadKeys();
+    if (adminToken) {
+      listApiKeyTemplates(adminToken)
+        .then((response) => setTemplates(response.templates))
+        .catch(() => setTemplates([]));
+    } else {
+      setTemplates([]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [adminToken]);
+
+  const handleTemplateSelect = (templateId: string) => {
+    setSelectedTemplate(templateId);
+    const template = templates.find((t) => t.id === templateId);
+    if (template) {
+      setForm((current) => ({
+        ...current,
+        template: template.name,
+        scopes: template.scopes,
+        rateLimitPerMinute: template.rateLimitPerMinute ?? current.rateLimitPerMinute,
+      }));
+    } else {
+      setForm((current) => ({ ...DEFAULT_FORM, name: current.name, template: "" }));
+      setSelectedTemplate("");
+    }
+  };
 
   const toggleScope = (scope: string) => {
     setForm((current) => ({
@@ -83,7 +116,11 @@ export default function ApiKeys() {
     try {
       const response = await createApiKey(adminToken, form);
       setGeneratedKey(response.apiKey);
+      setCopyStatus(null);
+      setGeneratedClientId(response.clientId ?? null);
+      setGeneratedClientSecret(response.clientSecret ?? null);
       setForm(DEFAULT_FORM);
+      setSelectedTemplate("");
       await loadKeys();
     } catch (createError) {
       setError(
@@ -105,6 +142,7 @@ export default function ApiKeys() {
     try {
       const response = await rotateApiKey(adminToken, id);
       setGeneratedKey(response.apiKey);
+      setCopyStatus(null);
       await loadKeys();
     } catch (rotateError) {
       setError(
@@ -125,6 +163,7 @@ export default function ApiKeys() {
     setError(null);
     try {
       await revokeApiKey(adminToken, id);
+      setRevokeCandidate(null);
       await loadKeys();
     } catch (revokeError) {
       setError(
@@ -134,6 +173,16 @@ export default function ApiKeys() {
       );
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleCopyGeneratedKey = async () => {
+    if (!generatedKey) return;
+    try {
+      await navigator.clipboard.writeText(generatedKey);
+      setCopyStatus("Copied API key to clipboard.");
+    } catch {
+      setCopyStatus("Copy failed. Select and copy the key manually.");
     }
   };
 
@@ -230,6 +279,30 @@ export default function ApiKeys() {
               />
             </label>
 
+            {templates.length > 0 && (
+              <label className="block">
+                <span className="mb-2 block text-sm font-medium text-white">
+                  Apply scope template
+                </span>
+                <select
+                  value={selectedTemplate}
+                  onChange={(event) => handleTemplateSelect(event.target.value)}
+                  className="w-full rounded-2xl border border-stellar-border bg-stellar-dark px-4 py-3 text-white outline-none transition focus:border-stellar-blue focus:ring-2 focus:ring-stellar-blue"
+                >
+                  <option value="">No template</option>
+                  {templates.map((template) => (
+                    <option key={template.id} value={template.id}>
+                      {template.name}
+                    </option>
+                  ))}
+                </select>
+                <span className="mt-1 block text-xs text-stellar-text-secondary">
+                  Selecting a template pre-fills scopes and rate limit from a saved
+                  scope bundle.
+                </span>
+              </label>
+            )}
+
             <div>
               <p className="mb-3 text-sm font-medium text-white">Scopes</p>
               <div className="grid gap-3 sm:grid-cols-3">
@@ -294,17 +367,77 @@ export default function ApiKeys() {
                 />
               </label>
             </div>
+
+            <label className="flex items-center gap-3 rounded-2xl border border-stellar-border bg-stellar-dark px-4 py-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.enableOAuth}
+                onChange={(event) =>
+                  setForm((current) => ({
+                    ...current,
+                    enableOAuth: event.target.checked,
+                  }))
+                }
+                className="h-4 w-4 rounded border-stellar-border bg-stellar-dark text-stellar-blue focus:ring-2 focus:ring-stellar-blue focus:ring-offset-0"
+              />
+              <div className="flex-1">
+                <span className="block text-sm font-medium text-white">
+                  Enable OAuth2 Client Credentials
+                </span>
+                <span className="block text-xs text-stellar-text-secondary mt-0.5">
+                  Generate client ID and secret for token-based authentication
+                </span>
+              </div>
+            </label>
           </div>
 
           <div className="mt-6 flex flex-col gap-4">
             {generatedKey && (
-              <div className="rounded-2xl border border-emerald-500/40 bg-emerald-500/10 p-4">
-                <p className="text-xs uppercase tracking-[0.2em] text-emerald-300">
-                  Generated key
+              <div className="rounded-2xl border border-emerald-500/40 bg-emerald-500/10 p-4 space-y-3">
+                <div>
+                  <p className="text-xs uppercase tracking-[0.2em] text-emerald-300">
+                    Generated API Key
+                  </p>
+                  <code className="mt-2 block overflow-x-auto text-sm text-white">
+                    {generatedKey}
+                  </code>
+                </div>
+                <div className="flex flex-wrap gap-3">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyGeneratedKey()}
+                    className="rounded-full border border-emerald-500/40 px-4 py-2 text-sm text-emerald-200 hover:border-emerald-300"
+                  >
+                    Copy generated API key
+                  </button>
+                  {copyStatus && <p role="status" className="text-sm text-emerald-200">{copyStatus}</p>}
+                </div>
+                {generatedClientId && generatedClientSecret && (
+                  <>
+                    <div>
+                      <p className="text-xs uppercase tracking-[0.2em] text-emerald-300">
+                        Client ID
+                      </p>
+                      <code className="mt-2 block overflow-x-auto text-sm text-white">
+                        {generatedClientId}
+                      </code>
+                    </div>
+                    <div>
+                      <p className="text-xs uppercase tracking-[0.2em] text-emerald-300">
+                        Client Secret
+                      </p>
+                      <code className="mt-2 block overflow-x-auto text-sm text-white">
+                        {generatedClientSecret}
+                      </code>
+                    </div>
+                    <p className="text-xs text-emerald-300/80">
+                      Use these credentials with POST /api/v1/oauth/token to get JWT access tokens
+                    </p>
+                  </>
+                )}
+                <p className="text-xs text-emerald-300/80">
+                  Save these credentials securely. They will not be shown again.
                 </p>
-                <code className="mt-2 block overflow-x-auto text-sm text-white">
-                  {generatedKey}
-                </code>
               </div>
             )}
 
@@ -404,7 +537,8 @@ export default function ApiKeys() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleRevoke(key.id)}
+                      disabled={Boolean(key.revokedAt)}
+                      onClick={() => setRevokeCandidate({ id: key.id, name: key.name })}
                       className="rounded-full border border-red-500/40 px-4 py-2 text-sm text-red-300 transition hover:bg-red-500/10"
                     >
                       Revoke
@@ -416,6 +550,24 @@ export default function ApiKeys() {
           </div>
         </section>
       </section>
+      {revokeCandidate && (
+        <div role="dialog" aria-modal="true" aria-labelledby="revoke-key-heading"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+          <div className="w-full max-w-md space-y-4 rounded-2xl border border-stellar-border bg-stellar-card p-6 text-white">
+            <h2 id="revoke-key-heading" className="text-xl font-semibold">Revoke API key?</h2>
+            <p>Revoke "{revokeCandidate.name}"? Clients using this key will lose access.</p>
+            <div className="flex justify-end gap-3">
+              <button type="button" onClick={() => setRevokeCandidate(null)}
+                className="rounded-full border border-stellar-border px-4 py-2">Cancel</button>
+              <button type="button" disabled={loading}
+                onClick={async () => {
+                  await handleRevoke(revokeCandidate.id);
+                }}
+                className="rounded-full bg-red-600 px-4 py-2 disabled:opacity-60">Confirm revoke</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,7 +1,10 @@
 import type { Knex } from "knex";
+import { randomBytes } from "crypto";
 import { getDatabase } from "../database/connection.js";
 import { logger } from "../utils/logger.js";
 import { OutboxProducer } from "../outbox/eventProducer.js";
+import { redactionService } from "../privacy/redaction.service.js";
+import { redactionDecisionService } from "../privacy/redactionDecision.service.js";
 
 // Import existing types from original webhook service
 import type {
@@ -42,6 +45,8 @@ export class OutboxWebhookService {
         throw new Error(`Rate limit exceeded for webhook endpoint: ${params.webhookEndpointId}`);
       }
 
+      const payload = this.redactWebhookPayload(params.payload);
+
       // Create delivery record in webhook_deliveries table (existing behavior)
       const deliveryId = crypto.randomUUID();
       const [delivery] = await tx("webhook_deliveries")
@@ -49,7 +54,7 @@ export class OutboxWebhookService {
           id: deliveryId,
           webhook_endpoint_id: params.webhookEndpointId,
           event_type: params.eventType,
-          payload: JSON.stringify(params.payload),
+          payload: JSON.stringify(payload),
           status: "pending",
           attempts: 0,
           created_at: new Date(),
@@ -65,7 +70,7 @@ export class OutboxWebhookService {
           deliveryId,
           webhookEndpointId: params.webhookEndpointId,
           eventType: params.eventType,
-          payload: params.payload,
+          payload,
           url: endpoint.url,
           secret: endpoint.secret,
           customHeaders: endpoint.customHeaders,
@@ -110,12 +115,13 @@ export class OutboxWebhookService {
       }
 
       const batchId = crypto.randomUUID();
+      const events = params.events.map((event) => this.redactWebhookPayload(event));
       const batchPayload = {
         batch: true,
         batchId,
         eventType: params.eventType,
-        count: params.events.length,
-        events: params.events,
+        count: events.length,
+        events,
         timestamp: new Date().toISOString(),
       };
 
@@ -212,7 +218,7 @@ export class OutboxWebhookService {
       await this.outboxProducer.publishTransactional(tx, {
         aggregateType: "Webhook",
         aggregateId: endpointId,
-        eventType: "webhook.endpoint_created",
+        eventType: "webhook.endpoint_created" as any,
         payload: {
           endpointId,
           ownerAddress,
@@ -279,7 +285,7 @@ export class OutboxWebhookService {
       await this.outboxProducer.publishTransactional(tx, {
         aggregateType: "Webhook",
         aggregateId: endpointId,
-        eventType: "webhook.endpoint_updated",
+        eventType: "webhook.endpoint_updated" as any,
         payload: {
           endpointId,
           ownerAddress,
@@ -322,7 +328,7 @@ export class OutboxWebhookService {
   }
 
   private generateSecret(): string {
-    return crypto.randomBytes(32).toString("hex");
+    return randomBytes(32).toString("hex");
   }
 
   private mapToEndpoint(row: any): WebhookEndpoint {
@@ -340,9 +346,22 @@ export class OutboxWebhookService {
       filterEventTypes: JSON.parse(row.filter_event_types || "[]"),
       isBatchDeliveryEnabled: row.is_batch_delivery_enabled,
       batchWindowMs: row.batch_window_ms,
+      retryBackoffMultiplier: row.retry_backoff_multiplier ?? 2,
+      retryMaxDelayMs: row.retry_max_delay_ms ?? 3600000,
+      retryJitterRatio: row.retry_jitter_ratio ?? 0.2,
+      consecutiveFailures: row.consecutive_failures ?? 0,
+      circuitBreakerStatus: row.circuit_breaker_status ?? "closed",
+      circuitBreakerTrippedAt: row.circuit_breaker_tripped_at ?? null,
+      circuitBreakerResetAt: row.circuit_breaker_reset_at ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
+  }
+
+  private redactWebhookPayload(payload: Record<string, any>): Record<string, any> {
+    const result = redactionService.redact(payload, { sink: "webhook" });
+    void redactionDecisionService.record(result.decision);
+    return result.output as Record<string, any>;
   }
 
   private mapToDelivery(row: any): WebhookDelivery {

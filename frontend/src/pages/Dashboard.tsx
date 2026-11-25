@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useRef, useEffect } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAssetsWithHealth } from "../hooks/useAssets";
 import { useBridges } from "../hooks/useBridges";
@@ -8,6 +8,8 @@ import {
   type DashboardFilters,
 } from "../hooks/useDashboardFilters";
 import { usePullToRefresh } from "../hooks/usePullToRefresh";
+import { useDashboardLayout } from "../hooks/useDashboardLayout";
+import DashboardLayoutCustomizer from "../components/dashboard/DashboardLayoutCustomizer";
 import BridgeStatusCard from "../components/BridgeStatusCard";
 import WatchlistWidget from "../components/watchlist/WatchlistWidget";
 import ExternalDependencyPanel from "../components/dashboard/ExternalDependencyPanel";
@@ -17,6 +19,10 @@ import { SummaryCard } from "../components/SummaryCard";
 import AssetDiscoverySection from "../components/dashboard/AssetDiscoverySection";
 import FavoriteTagChip from "../components/favorites/FavoriteTagChip";
 import AssetFilterPanel from "../components/Filters/AssetFilterPanel";
+import FilterPresetsMenu from "../components/Filters/FilterPresetsMenu";
+import DashboardTour from "../components/dashboard/DashboardTour";
+import { useDashboardTour, type TourStep } from "../hooks/useDashboardTour";
+import { LiveUpdatePill } from "../components/LiveUpdatePill";
 import { useFavorites } from "../hooks/useFavorites";
 import ExportPickerDialog from "../components/ExportPickerDialog";
 import { Tabs, TabList, Tab, TabPanel } from "../components/Tabs";
@@ -25,7 +31,15 @@ import KpiBanner, { type KpiBannerItem } from "../components/dashboard/KpiBanner
 import DrilldownDrawer, {
   type DrilldownContext,
 } from "../components/dashboard/DrilldownDrawer";
+import InlineStatusCards from "../components/dashboard/InlineStatusCards";
+import MetricsInspectorDrawer, {
+  type MetricInspectorMetadata,
+} from "../components/dashboard/MetricsInspectorDrawer";
 import DashboardSharingModal from "../components/dashboard/DashboardSharingModal";
+import AssetInsightsTray from "../components/asset/AssetInsightsTray";
+import { useUIStore } from "../stores/uiStore";
+import { SkeletonCard } from "../components/Skeleton";
+import { WidgetErrorBoundary } from "../components/ErrorBoundary";
 import type { AssetWithHealth, Bridge, FilterStatus } from "../types";
 
 type DashboardView = "overview" | "assets" | "bridges";
@@ -34,6 +48,37 @@ type BridgeStatusFilter = "all" | "healthy" | "degraded" | "down" | "unknown";
 const VIEW_PARAM = "dashboard_view";
 const BRIDGE_STATUS_PARAM = "dashboard_bridge_status";
 const DRILLDOWN_PARAM = "drilldown";
+
+const dashboardTourSteps: TourStep[] = [
+  {
+    id: "toolbar",
+    target: '[data-tour="toolbar"]',
+    title: "Toolbar actions",
+    body: "Save filter presets, refresh data, export, and share the current view from here.",
+    placement: "bottom",
+  },
+  {
+    id: "filters",
+    target: '[data-tour="filters"]',
+    title: "Filters",
+    body: "Narrow the dashboard by assets, bridges, status, and time range. Active filters are encoded in the URL.",
+    placement: "right",
+  },
+  {
+    id: "kpis",
+    target: '[data-tour="kpis"]',
+    title: "Key metrics",
+    body: "Live KPIs summarise total value locked, monitored assets, active bridges, and system health. Inspect any card to drill down.",
+    placement: "bottom",
+  },
+  {
+    id: "status-cards",
+    target: '[data-tour="status-cards"]',
+    title: "Status at a glance",
+    body: "These cards highlight the assets and bridges that need attention right now.",
+    placement: "top",
+  },
+];
 
 const dashboardViews: Array<{ id: DashboardView; label: string; description: string }> = [
   { id: "overview", label: "Overview", description: "Assets and bridges together" },
@@ -146,17 +191,30 @@ export default function Dashboard() {
   const navigate = useNavigate();
   const [exportPickerOpen, setExportPickerOpen] = useState(false);
   const [sharingOpen, setSharingOpen] = useState(false);
+  const [inspectedMetricId, setInspectedMetricId] = useState<string | null>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const insightsTrayOpen = useUIStore((s) => s.insightsTrayOpen);
+  const insightsTraySymbol = useUIStore((s) => s.selectedAsset);
+  const closeInsightsTray = useUIStore((s) => s.closeInsightsTray);
   const {
     data: assetsWithHealth,
     isLoading: assetsLoading,
+    isFetching: assetsFetching,
+    dataUpdatedAt: assetsUpdatedAt,
     refetch: refetchAssets,
   } = useAssetsWithHealth();
   const { favoritesFilterMode, toggleFavoriteBridge, favoriteBridges } = useFavorites();
   const {
     data: bridgesData,
     isLoading: bridgesLoading,
+    isFetching: bridgesFetching,
+    dataUpdatedAt: bridgesUpdatedAt,
     refetch: refetchBridges,
   } = useBridges();
+  const dashboardUpdatedAt =
+    Math.max(assetsUpdatedAt, bridgesUpdatedAt) > 0
+      ? Math.max(assetsUpdatedAt, bridgesUpdatedAt)
+      : null;
   const dashboard = useDashboardUrlState();
   const {
     filters,
@@ -169,14 +227,50 @@ export default function Dashboard() {
     clearAll,
     savePreset,
     applyPreset,
+    renamePreset,
+    setPresetShared,
     deletePreset,
   } = useDashboardFilters();
+  const tour = useDashboardTour({ stepCount: dashboardTourSteps.length });
+  const {
+    layout,
+    isCustomizing,
+    setIsCustomizing,
+    toggleWidgetVisibility,
+    moveWidget,
+    resetLayout,
+    isWidgetVisible,
+  } = useDashboardLayout();
   const pullToRefresh = usePullToRefresh({
     enabled: true,
     onRefresh: async () => {
       await Promise.all([refetchAssets(), refetchBridges()]);
     },
   });
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!gridRef.current) return;
+      const widgets = Array.from(
+        gridRef.current.querySelectorAll("[data-widget-id]")
+      ) as HTMLElement[];
+      if (widgets.length === 0) return;
+
+      const focused = document.activeElement as HTMLElement;
+      const focusedIndex = widgets.indexOf(focused);
+
+      if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+        e.preventDefault();
+        widgets[(focusedIndex + 1) % widgets.length]?.focus();
+      } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+        e.preventDefault();
+        widgets[(focusedIndex - 1 + widgets.length) % widgets.length]?.focus();
+      }
+    };
+
+    gridRef.current?.addEventListener("keydown", handleKeyDown);
+    return () => gridRef.current?.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   const availableAssets = useMemo(() => {
     if (!assetsWithHealth) return [];
@@ -190,6 +284,13 @@ export default function Dashboard() {
       (a, b) => a.localeCompare(b),
     );
   }, [bridgesData?.bridges]);
+  const activitySourceOptions = useMemo(
+    () => [
+      ...availableAssets.map((symbol) => `asset:${symbol}`),
+      ...availableBridges.map((name) => `bridge:${name}`),
+    ],
+    [availableAssets, availableBridges],
+  );
 
   const filteredAssets = useMemo(
     () => filterAssets(assetsWithHealth ?? [], filters),
@@ -372,7 +473,65 @@ export default function Dashboard() {
       totalTvl,
     ],
   );
+  const metricInspectorMetadata = useMemo<Record<string, MetricInspectorMetadata>>(
+    () => ({
+      tvl: {
+        id: "tvl",
+        label: "Total value locked",
+        definition:
+          "The sum of total value locked across bridges that match the current dashboard bridge, favorite, and view filters.",
+        source:
+          "Bridge records from the bridges API, using each bridge totalValueLocked field after client-side filters are applied.",
+        context: `${filteredBridges.length} bridges are included in the current view for a combined ${formatCurrency(totalTvl)}.`,
+        refresh:
+          "Bridge data is queried by React Query and refreshes with the dashboard data cycle or manual refresh.",
+      },
+      assets: {
+        id: "assets",
+        label: "Monitored assets",
+        definition:
+          "The number of assets with health records visible after asset, status, and time filters are applied.",
+        source:
+          "Asset and health-score records from the assets-with-health API, scoped through dashboard filter state.",
+        context: `${filteredAssets.length} assets are visible, with ${improvingAssets} improving and ${deterioratingAssets} deteriorating.`,
+        refresh:
+          "Asset health refreshes automatically and can be refreshed manually from the dashboard toolbar.",
+      },
+      bridges: {
+        id: "bridges",
+        label: "Active bridges",
+        definition: "The count of filtered bridges that are not currently reported as down.",
+        source:
+          "Bridge status records from the bridges API, filtered by bridge status, favorites, and selected bridges.",
+        context: `${activeBridgeCount} of ${filteredBridges.length} filtered bridges are active.`,
+        refresh: "Bridge statuses refresh with the dashboard query cadence and pull-to-refresh action.",
+      },
+      health: {
+        id: "health",
+        label: "System health",
+        definition:
+          "The arithmetic average of visible asset health scores, with bridge mismatch count shown as operational context.",
+        source:
+          "Health-score payloads from monitored assets, combined with bridge mismatch percentages from bridge records.",
+        context: `Average health is ${formatPercent(averageHealth)} and ${mismatchBridgeCount} bridges exceed the mismatch threshold.`,
+        refresh: "Health data follows the asset health query cadence and WebSocket updates where available.",
+      },
+    }),
+    [
+      activeBridgeCount,
+      averageHealth,
+      deterioratingAssets,
+      filteredAssets.length,
+      filteredBridges.length,
+      improvingAssets,
+      mismatchBridgeCount,
+      totalTvl,
+    ],
+  );
   const activeDrilldown = activeDrilldownId ? drilldownContexts[activeDrilldownId] ?? null : null;
+  const inspectedMetric = inspectedMetricId
+    ? metricInspectorMetadata[inspectedMetricId] ?? null
+    : null;
 
   function setDrilldown(id: string | null) {
     const params = new URLSearchParams(location.search);
@@ -389,6 +548,264 @@ export default function Dashboard() {
       ? `https://bridge-watch.local${location.pathname}${location.search}`
       : window.location.href;
 
+  const withWidgetErrorBoundary = (
+    widget: React.ReactNode | null,
+    widgetId: string,
+    widgetTitle: string
+  ) => {
+    if (!widget) return null;
+    return (
+      <WidgetErrorBoundary key={`${widgetId}-boundary`} widgetId={widgetId} widgetTitle={widgetTitle}>
+        {widget}
+      </WidgetErrorBoundary>
+    );
+  };
+
+  const renderWidget = (id: string) => {
+    if (!isWidgetVisible(id)) return null;
+
+    switch (id) {
+      case "kpi-banner":
+        return withWidgetErrorBoundary(
+          <div
+            data-tour="kpis"
+            data-widget-id="kpi-banner"
+            tabIndex={0}
+            className="focus:ring-2 focus:ring-stellar-blue outline-none"
+          >
+            <KpiBanner
+              items={kpiItems}
+              loading={assetsLoading || bridgesLoading}
+              layout={dashboard.state.view === "overview" ? "expanded" : "compact"}
+              onDrilldown={(item) => setDrilldown(item.id)}
+              onInspectMetric={(item) => setInspectedMetricId(item.id)}
+            />
+          </div>,
+          "kpi-banner",
+          "KPI Banner"
+        );
+
+      case "status-cards":
+        return withWidgetErrorBoundary(
+          <div data-tour="status-cards">
+            <InlineStatusCards
+              assets={filteredAssets}
+              bridges={filteredBridges}
+              loading={assetsLoading || bridgesLoading}
+            />
+          </div>,
+          "status-cards",
+          "Status Cards"
+        );
+
+      case "overview-stats":
+        return withWidgetErrorBoundary(
+          <section aria-labelledby="overview-stats" className="w-full min-w-0">
+            <h2 id="overview-stats" className="text-xl font-semibold text-white mb-4">
+              Overview
+            </h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
+              <SummaryCard
+                title="Total Value Locked"
+                value={
+                  bridgesLoading
+                    ? "--"
+                    : `$${(bridgesData?.bridges ?? [])
+                        .reduce((sum, b) => sum + b.totalValueLocked, 0)
+                        .toLocaleString() || "0"}`
+                }
+                loading={bridgesLoading}
+                icon="💰"
+                href="/bridges"
+              />
+              <SummaryCard
+                title="Monitored Assets"
+                value={assetsLoading ? "--" : assetsWithHealth?.length || 0}
+                loading={assetsLoading}
+                icon="📊"
+                href="/assets"
+              />
+              <SummaryCard
+                title="Active Bridges"
+                value={
+                  bridgesLoading
+                    ? "--"
+                    : bridgesData?.bridges.filter((b: { status: string }) => b.status !== "down").length || 0
+                }
+                loading={bridgesLoading}
+                icon="🌉"
+                href="/bridges"
+              />
+              <SummaryCard
+                title="System Health"
+                value={assetsLoading ? "--" : "85%"}
+                trend={{ value: "Improving", direction: "up" }}
+                loading={assetsLoading}
+                icon="❤️"
+                href="/analytics"
+              />
+            </div>
+          </section>,
+          "overview-stats",
+          "Overview Statistics"
+        );
+
+      case "sparkline-grid":
+        return showAssets
+          ? withWidgetErrorBoundary(
+              <div className="w-full min-w-0 overflow-hidden">
+                <ComparativeSparklineGrid items={sparklineItems} />
+              </div>,
+              "sparkline-grid",
+              "Sparkline Grid"
+            )
+          : null;
+
+      case "asset-discovery":
+        return showAssets
+          ? withWidgetErrorBoundary(
+              <section ref={gridRef}>
+                <div className="mb-4 flex items-center justify-between">
+                  <h2 className="text-xl font-semibold text-white">Asset Health</h2>
+                </div>
+                {showFilteredAssetEmpty ? (
+                  <div
+                    data-widget-id="asset-empty"
+                    tabIndex={0}
+                    className="rounded-lg border border-stellar-border bg-stellar-card p-8 text-center focus:ring-2 focus:ring-stellar-blue outline-none"
+                  >
+                    <p className="text-stellar-text-secondary">No assets match the selected filters.</p>
+                    <button
+                      type="button"
+                      onClick={clearAll}
+                      className="mt-3 text-sm text-stellar-blue hover:underline"
+                    >
+                      Clear filters
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    data-widget-id="asset-discovery"
+                    tabIndex={0}
+                    className="focus:ring-2 focus:ring-stellar-blue outline-none"
+                  >
+                    <AssetDiscoverySection assets={filteredAssets} isLoading={assetsLoading} />
+                  </div>
+                )}
+              </section>,
+              "asset-discovery",
+              "Asset Discovery"
+            )
+          : null;
+
+      case "watchlist":
+        return showAssets
+          ? withWidgetErrorBoundary(
+              <div>
+                <WatchlistWidget />
+              </div>,
+              "watchlist",
+              "Watchlist"
+            )
+          : null;
+
+      case "external-dependencies":
+        return showAssets
+          ? withWidgetErrorBoundary(
+              <div>
+                <ExternalDependencyPanel />
+              </div>,
+              "external-dependencies",
+              "External Dependencies"
+            )
+          : null;
+
+      case "activity-timeline":
+        return withWidgetErrorBoundary(
+          <section>
+            <RecentActivityTimeline
+              maxEvents={50}
+              defaultMode="compact"
+              showFilters={true}
+              showHeader={true}
+              sourceOptions={activitySourceOptions}
+            />
+          </section>,
+          "activity-timeline",
+          "Activity Timeline"
+        );
+
+      case "bridge-status":
+        return showBridges
+          ? withWidgetErrorBoundary(
+              <section>
+                <div className="flex items-center justify-between mb-4">
+                  <h2 className="text-xl font-semibold text-white">Bridge Status</h2>
+                  <Link to="/bridges" className="text-sm text-stellar-blue hover:underline">
+                    View all
+                  </Link>
+                </div>
+                {bridgesLoading ? (
+                  <div
+                    className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6"
+                    role="status"
+                    aria-label="Loading bridges"
+                  >
+                    {Array.from({ length: 3 }).map((_, i) => (
+                      <SkeletonCard
+                        key={i}
+                        showHeader={false}
+                        rows={4}
+                        height={160}
+                        ariaLabel="Loading bridge card"
+                      />
+                    ))}
+                  </div>
+                ) : filteredBridges.length > 0 ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
+                    {filteredBridges.map((bridge) => (
+                      <div key={bridge.name} className="space-y-2">
+                        <BridgeStatusCard
+                          {...bridge}
+                          topRight={
+                            <FavoriteTagChip
+                              compact
+                              label={bridge.name}
+                              active={favoriteBridges.includes(bridge.name)}
+                              onToggle={() => toggleFavoriteBridge(bridge.name)}
+                            />
+                          }
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setDrilldown("bridges")}
+                          className="w-full min-h-[44px] rounded-md border border-stellar-border px-3 py-2.5 text-xs font-medium text-stellar-text-secondary transition-colors hover:border-stellar-blue hover:text-white focus:outline-none focus:ring-2 focus:ring-stellar-blue flex items-center justify-center"
+                        >
+                          Inspect bridge details
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="bg-stellar-card border border-stellar-border rounded-lg p-8 text-center">
+                    <p className="text-stellar-text-secondary">
+                      {bridgeFiltersActive
+                        ? "No bridges match the selected filters."
+                        : "No bridge data available yet."}
+                    </p>
+                  </div>
+                )}
+              </section>,
+              "bridge-status",
+              "Bridge Status"
+            )
+          : null;
+
+      default:
+        return null;
+    }
+  };
+
   return (
     <div className="space-y-8">
       <PullToRefresh
@@ -399,54 +816,85 @@ export default function Dashboard() {
       />
 
       <div className="flex flex-col gap-6 md:flex-row">
-        <AssetFilterPanel
-          assets={availableAssets}
-          bridges={availableBridges}
-          filters={filters}
-          savedPresets={savedPresets}
-          hasActiveFilters={hasActiveFilters}
-          onToggleAsset={toggleAsset}
-          onToggleBridge={toggleBridge}
-          onStatusChange={setStatus}
-          onTimeRangeChange={setTimeRange}
-          onClearAll={clearAll}
-          onSavePreset={savePreset}
-          onApplyPreset={applyPreset}
-          onDeletePreset={deletePreset}
-        />
+        <div data-tour="filters" className="w-full md:w-80 md:shrink-0">
+          <AssetFilterPanel
+            assets={availableAssets}
+            bridges={availableBridges}
+            filters={filters}
+            savedPresets={savedPresets}
+            hasActiveFilters={hasActiveFilters}
+            onToggleAsset={toggleAsset}
+            onToggleBridge={toggleBridge}
+            onStatusChange={setStatus}
+            onTimeRangeChange={setTimeRange}
+            onClearAll={clearAll}
+            onSavePreset={savePreset}
+            onApplyPreset={applyPreset}
+            onDeletePreset={deletePreset}
+          />
+        </div>
 
         <main className="flex-1 space-y-8 min-w-0">
           <div className="space-y-4 rounded-2xl border border-stellar-border bg-gradient-to-br from-stellar-card via-stellar-card to-stellar-dark/40 p-6">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
           <div>
-            <h1 className="text-3xl font-bold text-white">Dashboard</h1>
+            <div className="flex flex-wrap items-center gap-3">
+              <h1 className="text-3xl font-bold text-white">Dashboard</h1>
+              <LiveUpdatePill
+                updatedAt={dashboardUpdatedAt}
+                polling={assetsFetching || bridgesFetching}
+              />
+            </div>
             <p className="mt-2 max-w-2xl text-stellar-text-secondary">
               Real-time monitoring of bridged assets on the Stellar network, with shareable
               views for assets, bridges, and the combined overview.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div data-tour="toolbar" className="flex flex-wrap items-center gap-2">
+            <FilterPresetsMenu
+              filters={filters}
+              presets={savedPresets}
+              onSavePreset={savePreset}
+              onApplyPreset={applyPreset}
+              onRenamePreset={renamePreset}
+              onDeletePreset={deletePreset}
+              onToggleShared={setPresetShared}
+            />
+            <button
+              type="button"
+              onClick={tour.start}
+              className="min-h-[44px] inline-flex items-center justify-center rounded-full border border-stellar-border px-4 py-2 text-sm text-white transition-colors hover:bg-stellar-border focus:outline-none focus:ring-2 focus:ring-stellar-blue"
+            >
+              {tour.completed ? "Replay tour" : "Take a tour"}
+            </button>
             <button
               type="button"
               onClick={() => {
                 void pullToRefresh.refresh();
               }}
-              className="rounded-full border border-stellar-border px-4 py-2 text-sm text-white transition-colors hover:bg-stellar-border"
+              className="min-h-[44px] inline-flex items-center justify-center rounded-full border border-stellar-border px-4 py-2 text-sm text-white transition-colors hover:bg-stellar-border focus:outline-none focus:ring-2 focus:ring-stellar-blue"
             >
               Refresh data
             </button>
             <button
               type="button"
+              onClick={() => setIsCustomizing(true)}
+              className="min-h-[44px] inline-flex items-center justify-center rounded-full border border-stellar-border px-4 py-2 text-sm text-white transition-colors hover:bg-stellar-border focus:outline-none focus:ring-2 focus:ring-stellar-blue"
+            >
+              Customize layout
+            </button>
+            <button
+              type="button"
               onClick={() => setExportPickerOpen(true)}
-              className="rounded-full border border-stellar-border px-4 py-2 text-sm text-white transition-colors hover:bg-stellar-border"
+              className="min-h-[44px] inline-flex items-center justify-center rounded-full border border-stellar-border px-4 py-2 text-sm text-white transition-colors hover:bg-stellar-border focus:outline-none focus:ring-2 focus:ring-stellar-blue"
             >
               Export data
             </button>
             <button
               type="button"
               onClick={() => setSharingOpen(true)}
-              className="rounded-full border border-stellar-border px-4 py-2 text-sm text-white transition-colors hover:bg-stellar-border"
+              className="min-h-[44px] inline-flex items-center justify-center rounded-full border border-stellar-border px-4 py-2 text-sm text-white transition-colors hover:bg-stellar-border focus:outline-none focus:ring-2 focus:ring-stellar-blue"
             >
               Share view
             </button>
@@ -459,7 +907,7 @@ export default function Dashboard() {
                 className="flex flex-wrap items-center gap-2"
               >
                 {dashboardViews.map((view) => (
-                  <Tab key={view.id} id={view.id}>
+                  <Tab key={view.id} id={view.id} className="min-h-[44px] inline-flex items-center">
                     {view.label}
                   </Tab>
                 ))}
@@ -482,7 +930,7 @@ export default function Dashboard() {
           <select
             value={dashboard.state.bridgeStatus}
             onChange={(e) => dashboard.setBridgeStatus(e.target.value as BridgeStatusFilter)}
-            className="min-w-44 rounded-md border border-stellar-border bg-stellar-card px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-stellar-blue"
+            className="min-h-[44px] min-w-44 rounded-md border border-stellar-border bg-stellar-card px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-stellar-blue"
             aria-label="Filter bridges by status"
           >
             {bridgeStatusOptions.map((option) => (
@@ -494,145 +942,7 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* Overview Stats */}
-      <KpiBanner
-        items={kpiItems}
-        loading={assetsLoading || bridgesLoading}
-        layout={dashboard.state.view === "overview" ? "expanded" : "compact"}
-        onDrilldown={(item) => setDrilldown(item.id)}
-      />
-
-      <section aria-labelledby="overview-stats">
-        <h2 id="overview-stats" className="text-xl font-semibold text-white mb-4">
-          Overview
-        </h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-          <SummaryCard
-            title="Total Value Locked"
-            value={
-              bridgesLoading
-                ? "--"
-                : `$${bridgesData?.bridges
-                    .reduce((sum, b) => sum + b.totalValueLocked, 0)
-                    .toLocaleString() || "0"}`
-            }
-            loading={bridgesLoading}
-            icon="💰"
-            href="/bridges"
-          />
-          <SummaryCard
-            title="Monitored Assets"
-            value={assetsLoading ? "--" : assetsWithHealth?.length || 0}
-            loading={assetsLoading}
-            icon="📊"
-            href="/assets"
-          />
-          <SummaryCard
-            title="Active Bridges"
-            value={
-              bridgesLoading
-                ? "--"
-                : bridgesData?.bridges.filter((b: any) => b.status !== "down").length || 0
-            }
-            loading={bridgesLoading}
-            icon="🌉"
-            href="/bridges"
-          />
-          <SummaryCard
-            title="System Health"
-            value={assetsLoading ? "--" : "85%"}
-            trend={{ value: "Improving", direction: "up" }}
-            loading={assetsLoading}
-            icon="❤️"
-            href="/analytics"
-          />
-        </div>
-      </section>
-
-      {showAssets ? <ComparativeSparklineGrid items={sparklineItems} /> : null}
-
-      {showAssets ? (
-        <section>
-          <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-xl font-semibold text-white">Asset Health</h2>
-          </div>
-          {showFilteredAssetEmpty ? (
-            <div className="rounded-lg border border-stellar-border bg-stellar-card p-8 text-center">
-              <p className="text-stellar-text-secondary">No assets match the selected filters.</p>
-              <button
-                type="button"
-                onClick={clearAll}
-                className="mt-3 text-sm text-stellar-blue hover:underline"
-              >
-                Clear filters
-              </button>
-            </div>
-          ) : (
-            <AssetDiscoverySection assets={filteredAssets} isLoading={assetsLoading} />
-          )}
-        </section>
-      ) : null}
-
-      {showAssets ? <WatchlistWidget /> : null}
-
-      {showAssets ? <ExternalDependencyPanel /> : null}
-
-      {/* Recent Activity Timeline */}
-      <section>
-        <RecentActivityTimeline
-          maxEvents={50}
-          defaultMode="compact"
-          showFilters={true}
-          showHeader={true}
-        />
-      </section>
-
-      {showBridges ? (
-        <section>
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-xl font-semibold text-white">Bridge Status</h2>
-            <Link to="/bridges" className="text-sm text-stellar-blue hover:underline">
-              View all
-            </Link>
-          </div>
-          {bridgesLoading ? (
-            <p className="text-stellar-text-secondary">Loading bridges...</p>
-          ) : filteredBridges.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {filteredBridges.map((bridge) => (
-                <div key={bridge.name} className="space-y-2">
-                  <BridgeStatusCard
-                    {...bridge}
-                    topRight={
-                      <FavoriteTagChip
-                        compact
-                        label={bridge.name}
-                        active={favoriteBridges.includes(bridge.name)}
-                        onToggle={() => toggleFavoriteBridge(bridge.name)}
-                      />
-                    }
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setDrilldown("bridges")}
-                    className="w-full rounded-md border border-stellar-border px-3 py-2 text-xs font-medium text-stellar-text-secondary transition-colors hover:border-stellar-blue hover:text-white focus:outline-none focus:ring-2 focus:ring-stellar-blue"
-                  >
-                    Inspect bridge details
-                  </button>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="bg-stellar-card border border-stellar-border rounded-lg p-8 text-center">
-              <p className="text-stellar-text-secondary">
-                {bridgeFiltersActive
-                  ? "No bridges match the selected filters."
-                  : "No bridge data available yet."}
-              </p>
-            </div>
-          )}
-        </section>
-      ) : null}
+      {layout.map((item) => renderWidget(item.id))}
         </main>
       </div>
       <ExportPickerDialog
@@ -646,11 +956,40 @@ export default function Dashboard() {
         currentUrl={currentShareUrl}
         onClose={() => setSharingOpen(false)}
       />
+      <DashboardLayoutCustomizer
+        open={isCustomizing}
+        onClose={() => setIsCustomizing(false)}
+        layout={layout}
+        onToggleVisibility={toggleWidgetVisibility}
+        onMoveWidget={moveWidget}
+        onResetLayout={resetLayout}
+      />
       <DrilldownDrawer
         open={Boolean(activeDrilldown)}
         context={activeDrilldown}
         onClose={() => setDrilldown(null)}
         onBack={() => setDrilldown(null)}
+      />
+      <MetricsInspectorDrawer
+        open={Boolean(inspectedMetric)}
+        metric={inspectedMetric}
+        onClose={() => setInspectedMetricId(null)}
+      />
+      <AssetInsightsTray
+        open={insightsTrayOpen}
+        symbol={insightsTraySymbol}
+        assetName={
+          assetsWithHealth?.find((a) => a.symbol === insightsTraySymbol)?.name ?? null
+        }
+        onClose={closeInsightsTray}
+      />
+      <DashboardTour
+        steps={dashboardTourSteps}
+        activeStep={tour.activeStep}
+        onNext={tour.next}
+        onPrev={tour.prev}
+        onSkip={tour.skip}
+        onFinish={tour.finish}
       />
     </div>
   );

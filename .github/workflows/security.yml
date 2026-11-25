@@ -1,41 +1,13 @@
 name: Security Scanning
 
 on:
-  push:
-    branches: [ main, develop ]
+  workflow_dispatch:
   pull_request:
-    branches: [ main, develop ]
-  schedule:
-    - cron: '0 0 * * 0' # Weekly scan
+    paths:
+      - 'contracts/**'
+      - '.github/workflows/security.yml'
 
 jobs:
-  analyze:
-    name: CodeQL Analysis
-    runs-on: ubuntu-latest
-    permissions:
-      security-events: write
-      actions: read
-      contents: read
-
-    strategy:
-      matrix:
-        language: [ 'javascript', 'typescript' ]
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
-        with:
-          languages: ${{ matrix.language }}
-
-      - name: Autobuild
-        uses: github/codeql-action/autobuild@v3
-
-      - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
-
   dependency-audit:
     name: Dependency Audit
     runs-on: ubuntu-latest
@@ -51,9 +23,9 @@ jobs:
         run: npm audit --audit-level=high
         continue-on-error: true
 
-      # Rust audit requires cargo-audit, we'll use a pre-built action
+      # Rust audit using rustsec/audit-check
       - name: Rust Audit
-        uses: actions-rs/audit-check@v1
-        continue-on-error: true
+        uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: contracts

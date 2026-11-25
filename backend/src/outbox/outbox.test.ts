@@ -85,14 +85,14 @@ describe("Outbox Pattern Implementation", () => {
     };
 
     // Mock the raw query for sequence generation
-    vi.spyOn(db, "raw").mockImplementation(async (sql: string, bindings?: any[]) => {
+    vi.spyOn(db, "raw").mockImplementation((async (sql: string, bindings?: any[]) => {
       if (sql.includes("get_next_outbox_sequence")) {
         const [aggregateType, aggregateId] = bindings || [];
         const seq = await mockGetNextSequence(aggregateType, aggregateId);
         return [{ get_next_outbox_sequence: seq }];
       }
       return [];
-    });
+    }) as any);
 
     outboxProducer = new OutboxProducer(db);
     adminApi = new OutboxAdminApi(db);
@@ -284,7 +284,7 @@ describe("Outbox Pattern Implementation", () => {
       await outboxProducer.markForRetry(eventId, "Final error", 5);
       
       const [finalEvent] = await db("outbox_events").select("*");
-      expect(finalEvent.status).toBe("failed");
+      expect(finalEvent.status).toBe("dead_letter");
 
       const deadLetterEvents = await db("dead_letter_events").select("*");
       expect(deadLetterEvents).toHaveLength(1);
@@ -334,7 +334,7 @@ describe("Outbox Pattern Implementation", () => {
         await outboxProducer.publish({
           aggregateType: "Test",
           aggregateId: `test-${i}`,
-          eventType: "test.event",
+          eventType: "test.event" as any,
           payload: { index: i },
         });
       }

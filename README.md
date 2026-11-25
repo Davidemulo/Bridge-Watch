@@ -156,6 +156,8 @@ stellar-bridge-watch/
 
 ## Quick Start
 
+### Standard Setup
+
 ```bash
 # Clone the repository
 git clone https://github.com/StellaBridge/Bridge-Watch.git
@@ -174,6 +176,165 @@ docker-compose up -d
 npm run dev
 ```
 
+### Local Sandbox (for Contract Development)
+
+If you're developing Soroban smart contracts, you can spin up a local Stellar network with deployed contracts using a single command:
+
+```bash
+# Start local Soroban sandbox with contracts deployed
+npm run sandbox:start
+```
+
+This command will:
+1. Check prerequisites (Docker, soroban-cli, Rust toolchain)
+2. Start a local Stellar Quickstart container with Soroban RPC
+3. Compile all contracts to WASM
+4. Deploy contracts to the local network
+5. Generate and fund test accounts
+6. Initialize contract state with mock data
+
+**Prerequisites:**
+- Docker (running)
+- [soroban-cli](https://soroban.stellar.org/docs/getting-started/setup) — `cargo install --locked soroban-cli`
+- Rust toolchain — `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
+- wasm32-unknown-unknown target — `rustup target add wasm32-unknown-unknown`
+
+**Generated Files:**
+- `.env.sandbox` — Contains deployed contract addresses and test account public keys (gitignored)
+- Private keys are managed by soroban-cli in `~/.config/soroban/identity/`
+
+**Network Endpoints:**
+- RPC: `http://127.0.0.1:8000/soroban/rpc`
+- Horizon: `http://127.0.0.1:8000`
+
+**Test Accounts:** admin, operator, test_user, treasury (all funded via friendbot)
+
+**Companion Commands:**
+```bash
+npm run sandbox:stop    # Stop the sandbox
+npm run sandbox:reset   # Reset to clean state
+npm run sandbox:logs    # View container logs
+```
+
+**Example Usage:**
+```bash
+# Invoke a contract function
+soroban contract invoke \
+  --id <CONTRACT_ID_FROM_.env.sandbox> \
+  --source-account admin \
+  --rpc-url http://127.0.0.1:8000/soroban/rpc \
+  --network-passphrase "Standalone Network ; February 2017" \
+  -- \
+  get_health \
+  --asset_code "USDC"
+```
+
+**Troubleshooting:**
+- **Container fails to start:** Check Docker daemon with `docker info`
+- **Compilation fails:** Verify Rust toolchain version with `cargo --version` and ensure wasm target is installed
+- **Deployment fails:** Check container health with `docker logs bridge-watch-soroban-sandbox`
+- **Reset state:** Run `npm run sandbox:reset` to start fresh
+
+## Docker Development Environment
+
+The project includes a comprehensive Docker Compose configuration for local development with all services pre-configured with health checks and data persistence.
+
+### Architecture
+
+The development stack includes:
+- **PostgreSQL + TimescaleDB** — Primary database with health checks (`pg_isready`) and named volume persistence
+- **Redis** — Caching layer with health checks (`redis-cli ping`) and data persistence
+- **Backend** — Node.js/TypeScript API with hot reload, depends on healthy PostgreSQL and Redis
+- **Frontend** — Vite/React with HMR, depends on backend
+- **PgAdmin 4** — Database management UI at `http://localhost:5050`
+- **Redis Commander** — Redis management UI at `http://localhost:8081`
+
+### Quick Start with Docker
+
+```bash
+# Start all services in background
+docker compose -f docker-compose.dev.yml up -d
+
+# View logs for all services
+docker compose -f docker-compose.dev.yml logs -f
+
+# View logs for specific service
+docker compose -f docker-compose.dev.yml logs -f backend
+
+# Check service health status
+docker compose -f docker-compose.dev.yml ps
+
+# Stop and remove containers (preserves volumes)
+docker compose -f docker-compose.dev.yml down
+
+# Stop and remove containers + volumes (full reset)
+docker compose -f docker-compose.dev.yml down -v
+```
+
+### Service URLs
+
+| Service | URL | Description |
+|---------|-----|-------------|
+| Frontend | http://localhost:5173 | Vite dev server with HMR |
+| Backend API | http://localhost:3001 | REST API & WebSocket |
+| Backend Health | http://localhost:3001/health | Health check endpoint |
+| PgAdmin 4 | http://localhost:5050 | Database management UI |
+| Redis Commander | http://localhost:8081 | Redis management UI |
+| PostgreSQL | localhost:5432 | Direct database access |
+| Redis | localhost:6379 | Direct Redis access |
+
+### Health Checks
+
+All services include health checks:
+- **PostgreSQL**: `pg_isready` every 10s
+- **Redis**: `redis-cli ping` every 10s
+- **Backend**: `wget` to `/health` every 30s
+- **Frontend**: `wget` to root every 30s
+- **PgAdmin**: `wget` to `/misc/ping` every 30s
+- **Redis Commander**: `wget` to root every 30s
+
+Services use `depends_on` with `condition: service_healthy` to ensure proper startup order.
+
+### Data Persistence
+
+Named volumes ensure data survives container restarts:
+- `postgres_data` — PostgreSQL data directory
+- `redis_data` — Redis data directory
+- `pgadmin_data` — PgAdmin configuration
+- `backend_node_modules` — Isolated node_modules for hot reload
+- `frontend_node_modules` — Isolated node_modules for hot reload
+
+To reset all data: `docker compose -f docker-compose.dev.yml down -v`
+
+### Using Make Commands
+
+```bash
+make dev        # Start development environment (docker compose up -d)
+make dev-logs   # View all logs
+make dev-down   # Stop containers (preserves volumes)
+make dev-clean  # Stop and remove everything including volumes
+```
+
+### Environment Variables
+
+Create a `.env` file from the example:
+
+```bash
+cp .env.example .env
+```
+
+Key variables for Docker:
+- `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` — Database credentials
+- `POSTGRES_PORT` — Database port (default: 5432)
+- `REDIS_PORT` — Redis port (default: 6379)
+- `PORT` — Backend port (default: 3001)
+- `WS_PORT` — WebSocket port (default: 3002)
+- `FRONTEND_PORT` — Frontend port (default: 5173)
+- `PGADMIN_EMAIL`, `PGADMIN_PASSWORD` — PgAdmin credentials
+- `REDIS_PASSWORD` — Redis password (optional)
+- `REDIS_COMMANDER_USER`, `REDIS_COMMANDER_PASSWORD` — Redis Commander credentials
+
+See `.env.example` for all available options.
 
 ## API Endpoints (MVP)
 
@@ -190,6 +351,10 @@ WS   /api/v1/ws                        # WebSocket for real-time updates
 
 ## Feature Documentation
 
+- Build cache matrix: [docs/build-cache-matrix.md](docs/build-cache-matrix.md)
+- Support handbook: [docs/support-handbook.md](docs/support-handbook.md)
+- Migration notes template: [docs/migration-notes-template.md](docs/migration-notes-template.md)
+- API authentication guide: [docs/api-authentication-guide.md](docs/api-authentication-guide.md)
 - Time range selector API: [docs/time-range-selector-api.md](docs/time-range-selector-api.md)
 - Watchlist feature: [docs/watchlist-feature.md](docs/watchlist-feature.md)
 - Visualization color system: [docs/data-visualization-color-system.md](docs/data-visualization-color-system.md)

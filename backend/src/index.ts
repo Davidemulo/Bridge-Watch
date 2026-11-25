@@ -1,5 +1,7 @@
 import Fastify from "fastify";
 import cors from "@fastify/cors";
+import helmet from "@fastify/helmet";
+import websocket from "@fastify/websocket";
 import websocket from "@fastify/websocket";
 import swagger from "@fastify/swagger";
 import swaggerUi from "@fastify/swagger-ui";
@@ -10,6 +12,7 @@ import { registerRoutes } from "./api/routes/index.js";
 import { registerValidation } from "./api/middleware/validation.js";
 import { registerMetrics } from "./api/middleware/metrics.js";
 import { startBridgeVerificationJob } from "./jobs/verification.job.js";
+import { startMigrationDriftMonitor, stopMigrationDriftMonitor } from "./jobs/migrationDrift.job.js";
 import { wsServer } from "./api/websocket/websocket.server.js";
 import {
   registerRateLimiting,
@@ -23,18 +26,22 @@ import { swaggerOptions, swaggerUiOptions } from "./config/openapi.js";
 import { registerCorrelationMiddleware } from "./api/middleware/correlation.middleware.js";
 import { registerRequestLoggingMiddleware } from "./api/middleware/logging.middleware.js";
 import { registerTracing } from "./api/middleware/tracing.js";
-import { getDatabase } from "./database/connection.js";
-import { initializeOutboxSystem, startOutboxSystem, stopOutboxSystem } from "./outbox/index.js";
+import { getTelegramBotService } from "./services/telegram.bot.service.js";
+import { registerCompatibilityMiddleware } from "./api/compatibility/middleware.js";
+import { registerDrainProtectionMiddleware } from "./api/middleware/drainProtection.middleware.js";
+import { drainProtocolService } from "./services/drainProtocol.service.js";
 
 export async function buildServer() {
   const server = Fastify({
     logger: false,
-    loggerInstance: logger,
+    loggerInstance: logger as any,
     ajv: {
       customOptions: {
         strict: false,
       },
     },
+    // Default body size limit (1MB) - can be overridden per-route
+    bodyLimit: config.BODY_LIMIT_DEFAULT,
   });
 
   // Register shared schemas referenced via $ref in route definitions
@@ -75,11 +82,86 @@ export async function buildServer() {
   // Register metrics middleware (to capture all requests)
   await registerMetrics(server as any);
 
+  // Register graceful shutdown drain protection middleware
+  await registerDrainProtectionMiddleware(server as any);
+
+  // Register security headers (helmet)
+  await server.register(helmet, {
+    contentSecurityPolicy: false,
+    hsts: {
+      maxAge: 31536000,
+      includeSubDomains: true,
+      preload: true,
+    },
+    frameguard: {
+      action: "deny",
+    },
+    noSniff: true,
+    xFrameOptions: { action: "deny" },
+  });
+
   // Register plugins
   await server.register(cors, {
-    origin: true,
+    origin: (origin, callback) => {
+      // Allow requests with no origin (like mobile apps or curl requests)
+      if (!origin) return callback(null, true);
+      
+      // Check if origin is in the allowed list
+      if (config.CORS_ALLOWED_ORIGINS.includes(origin)) {
+        return callback(null, true);
+      }
+      
+      // Log rejected origins for debugging
+      logger.warn({ msg: 'CORS_REJECTED', origin });
+      return callback(null, false);
+    },
     credentials: true,
   });
+
+  // Content-Length validation middleware - prevents oversized payloads before body parsing
+  server.addHook("onRequest", async (request, reply) => {
+    const contentLength = request.headers["content-length"];
+    if (contentLength) {
+      const length = parseInt(contentLength, 10);
+      if (isNaN(length) || length < 0) {
+        reply.code(400).send({ 
+          error: "Bad Request", 
+          message: "Invalid Content-Length header" 
+        });
+        return;
+      }
+      // Check against route-specific limit if set, otherwise use default
+      const routeLimit = (request.routeOptions?.config?.bodyLimit as number) || config.BODY_LIMIT_DEFAULT;
+      if (length > routeLimit) {
+        reply.code(413).send({ 
+          error: "Payload Too Large", 
+          message: `Request body exceeds maximum allowed size of ${routeLimit} bytes` 
+        });
+        return;
+      }
+    }
+  });
+
+  // Set higher body limits for specific routes that need it
+  server.addHook("onRoute", (routeOptions) => {
+    const path = routeOptions.url;
+    if (path) {
+      // Higher limits for bulk operations, imports, uploads
+      if (path.includes("/bulk") || path.includes("/import") || path.includes("/upload") || path.includes("/batch")) {
+        routeOptions.config = {
+          ...routeOptions.config,
+          bodyLimit: config.BODY_LIMIT_BULK_IMPORT,
+        };
+      } else if (path.includes("/upload") || path.includes("/file")) {
+        routeOptions.config = {
+          ...routeOptions.config,
+          bodyLimit: config.BODY_LIMIT_UPLOAD,
+        };
+      }
+    }
+  });
+
+  await registerCompatibilityMiddleware(server as any);
 
   // OpenAPI / Swagger — must be registered before routes so schemas are collected
   await server.register(swagger, swaggerOptions);
@@ -132,61 +214,6 @@ export async function buildServer() {
     },
   );
 
-  // Outbox health check endpoint
-  server.get(
-    "/api/v1/health/outbox",
-    {
-      schema: {
-        tags: ["Health"],
-        summary: "Outbox system health check",
-        response: {
-          200: {
-            type: "object",
-            properties: {
-              status: { type: "string", enum: ["healthy", "degraded", "unhealthy"] },
-              details: {
-                type: "object",
-                properties: {
-                  initialized: { type: "boolean" },
-                  dispatcherRunning: { type: "boolean" },
-                  pendingEvents: { type: "number" },
-                  failedEvents: { type: "number" },
-                  deadLetterEvents: { type: "number" },
-                },
-              },
-              timestamp: { type: "string", format: "date-time" },
-            },
-          },
-        },
-      },
-    },
-    async (request, reply) => {
-      try {
-        const { getOutboxSystem } = await import("../../outbox/index.js");
-        const outboxSystem = getOutboxSystem();
-        const healthCheck = await outboxSystem.healthCheck();
-        
-        return {
-          ...healthCheck,
-          timestamp: new Date().toISOString(),
-        };
-      } catch (error) {
-        return reply.code(503).send({
-          status: "unhealthy",
-          details: {
-            initialized: false,
-            dispatcherRunning: false,
-            pendingEvents: 0,
-            failedEvents: 0,
-            deadLetterEvents: 0,
-          },
-          error: "Outbox system not available",
-          timestamp: new Date().toISOString(),
-        });
-      }
-    },
-  );
-
   return server;
 }
 
@@ -199,20 +226,25 @@ async function start() {
       `Stellar Bridge Watch API running on port ${config.PORT}`
     );
 
-    // Initialize outbox system first (before other background services)
-    const db = getDatabase();
-    await initializeOutboxSystem(db);
-    server.log.info("Outbox system initialized");
-
     // Initialize background jobs
     await initJobSystem();
+
+    // Monitor for pending database migrations (#1426)
+    startMigrationDriftMonitor();
 
     // Initialize webhook delivery worker
     await initWebhookWorker();
 
-    // Start outbox dispatcher (after all other systems are ready)
-    await startOutboxSystem();
-    server.log.info("Outbox dispatcher started");
+    // Initialize Telegram bot service
+    const telegramService = getTelegramBotService();
+    if (config.TELEGRAM_BOT_ENABLED && config.TELEGRAM_BOT_TOKEN) {
+      try {
+        await telegramService.start();
+      } catch (error) {
+        server.log.error(error, "Failed to start Telegram bot service");
+        // Log error but don't exit - Telegram is a secondary service
+      }
+    }
   } catch (err) {
     server.log.error(err);
     process.exit(1);
@@ -220,12 +252,20 @@ async function start() {
 
   // ─── Graceful shutdown ──────────────────────────────────────────────────────
   const shutdown = async (signal: string) => {
-    logger.info({ signal }, "Shutdown signal received");
+    logger.info({ signal }, "Shutdown signal received; initiating drain protocol");
+    await drainProtocolService.startDrain({ reason: `Received signal ${signal}`, initiatedBy: "system" });
 
-    // Stop outbox system first
-    await stopOutboxSystem();
-    logger.info("Outbox system stopped");
+    // Stop Telegram bot service
+    const telegramService = getTelegramBotService();
+    if (telegramService.isRunning()) {
+      try {
+        await telegramService.stop();
+      } catch (error) {
+        logger.error(error, "Error stopping Telegram bot service");
+      }
+    }
 
+    stopMigrationDriftMonitor();
     await wsServer.shutdown();
     await server.close();
     await JobQueue.getInstance().stop();

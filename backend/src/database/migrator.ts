@@ -3,6 +3,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { getDatabase } from "./connection.js";
 import { logger } from "../utils/logger.js";
+import { config } from "../config/index.js";
 
 export interface MigrationRecord {
   name: string;
@@ -54,7 +55,7 @@ function getMigrationName(entry: MigrationListEntry): string {
 export class Migrator {
   private db = getDatabase();
   private migrationsDir = path.resolve(process.cwd(), "src/database/migrations");
-  readonly env: string = process.env.NODE_ENV ?? "development";
+  readonly env: string = config.NODE_ENV ?? "development";
 
   // ---------------------------------------------------------------------------
   // Forward migration
@@ -64,7 +65,7 @@ export class Migrator {
   async up(): Promise<void> {
     this.warnIfProduction("running migrations");
 
-    const [batchNo, migrations] = await this.db.migrate.latest();
+    const [batchNo, migrations] = await this.db.migrate.latest({ disableTransactions: false });
 
     if (migrations.length === 0) {
       logger.info("Already up to date — no pending migrations.");
@@ -88,7 +89,10 @@ export class Migrator {
   async rollback(all = false): Promise<void> {
     this.warnIfProduction("rolling back migrations");
 
-    const [batchNo, migrations] = await this.db.migrate.rollback(undefined, all);
+    const [batchNo, migrations] = await this.db.migrate.rollback(
+      { disableTransactions: false },
+      all
+    );
 
     if (migrations.length === 0) {
       logger.info("Nothing to roll back.");

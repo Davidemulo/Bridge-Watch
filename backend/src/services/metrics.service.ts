@@ -22,6 +22,7 @@ class MetricsService {
   public dbConnectionsIdle: Gauge;
   public dbQueriesTotal: Counter;
   public dbQueryErrors: Counter;
+  public dbPendingMigrationsCount: Gauge;
 
   // Queue Metrics
   public queueJobsActive: Gauge;
@@ -29,6 +30,10 @@ class MetricsService {
   public queueJobsCompleted: Counter;
   public queueJobsFailed: Counter;
   public queueJobDuration: Histogram;
+
+  public bullQueueWaitingTotal: Gauge;
+  public bullQueueFailedTotal: Gauge;
+  public bullQueueActiveTotal: Gauge;
 
   // Business Metrics
   public bridgeVerificationsTotal: Counter;
@@ -39,6 +44,12 @@ class MetricsService {
   public liquidityTVL: Gauge;
   public alertsTriggered: Counter;
   public circuitBreakerTrips: Counter;
+  public workerRestartsTotal: Counter;
+  // #1243 — EVM reserve attestation telemetry
+  public bridgeReserveRatio: Gauge;
+  public bridgeReserveMismatchDetected: Gauge;
+  // #1245 — Bridge health telemetry
+  public horizonCursorLastSyncTimestamp: Gauge;
 
   // Cache Metrics
   public cacheHits: Counter;
@@ -57,6 +68,18 @@ class MetricsService {
   // WebSocket Metrics
   public websocketConnections: Gauge;
   public websocketMessagesTotal: Counter;
+
+  // #1058 — Request Sampling Metrics
+  public samplingRuleEvaluationsTotal: Counter;
+
+  // #1059 — Error Catalog Metrics
+  public errorCatalogLookupsTotal: Counter;
+
+  // #1060 — Change Approval Metrics
+  public changeRequestsTotal: Counter;
+
+  // #1061 — Config Rollback Metrics
+  public configRollbacksTotal: Counter;
 
   constructor() {
     this.registry = new Registry();
@@ -77,6 +100,9 @@ class MetricsService {
     this.queueJobsCompleted = undefined as any;
     this.queueJobsFailed = undefined as any;
     this.queueJobDuration = undefined as any;
+    this.bullQueueWaitingTotal = undefined as any;
+    this.bullQueueFailedTotal = undefined as any;
+    this.bullQueueActiveTotal = undefined as any;
     this.bridgeVerificationsTotal = undefined as any;
     this.bridgeVerificationSuccess = undefined as any;
     this.bridgeVerificationFailure = undefined as any;
@@ -85,6 +111,10 @@ class MetricsService {
     this.liquidityTVL = undefined as any;
     this.alertsTriggered = undefined as any;
     this.circuitBreakerTrips = undefined as any;
+    this.workerRestartsTotal = undefined as any;
+    this.bridgeReserveRatio = undefined as any;
+    this.bridgeReserveMismatchDetected = undefined as any;
+    this.horizonCursorLastSyncTimestamp = undefined as any;
     this.cacheHits = undefined as any;
     this.cacheMisses = undefined as any;
     this.cacheSize = undefined as any;
@@ -97,7 +127,16 @@ class MetricsService {
     this.apiKeyRateLimitHits = undefined as any;
     this.websocketConnections = undefined as any;
     this.websocketMessagesTotal = undefined as any;
-    
+
+    // #1058 — Request Sampling
+    this.samplingRuleEvaluationsTotal = undefined as any;
+    // #1059 — Error Catalog
+    this.errorCatalogLookupsTotal = undefined as any;
+    // #1060 — Change Approval
+    this.changeRequestsTotal = undefined as any;
+    // #1061 — Config Rollback
+    this.configRollbacksTotal = undefined as any;
+
     this.initializeMetrics();
   }
 
@@ -182,6 +221,14 @@ class MetricsService {
       registers: [this.registry],
     });
 
+    // Set to 1 per currently-pending migration, labeled by name (#1426).
+    this.dbPendingMigrationsCount = new Gauge({
+      name: "db_pending_migrations_count",
+      help: "Set to 1 per pending database migration, labeled by migration name",
+      labelNames: ["migration"],
+      registers: [this.registry],
+    });
+
     // Queue Metrics
     this.queueJobsActive = new Gauge({
       name: "queue_jobs_active",
@@ -216,6 +263,27 @@ class MetricsService {
       help: "Queue job processing duration in seconds",
       labelNames: ["queue_name", "job_type"],
       buckets: [1, 5, 10, 30, 60, 120, 300, 600],
+      registers: [this.registry],
+    });
+
+    this.bullQueueWaitingTotal = new Gauge({
+      name: "bull_queue_waiting_total",
+      help: "Total number of waiting bullmq jobs",
+      labelNames: ["queue_name"],
+      registers: [this.registry],
+    });
+
+    this.bullQueueFailedTotal = new Gauge({
+      name: "bull_queue_failed_total",
+      help: "Total number of failed bullmq jobs",
+      labelNames: ["queue_name"],
+      registers: [this.registry],
+    });
+
+    this.bullQueueActiveTotal = new Gauge({
+      name: "bull_queue_active_total",
+      help: "Total number of active bullmq jobs",
+      labelNames: ["queue_name"],
       registers: [this.registry],
     });
 
@@ -273,6 +341,36 @@ class MetricsService {
       name: "circuit_breaker_trips_total",
       help: "Total number of circuit breaker trips",
       labelNames: ["bridge_id", "reason"],
+      registers: [this.registry],
+    });
+
+    this.workerRestartsTotal = new Counter({
+      name: "worker_restarts_total",
+      help: "Total number of worker restarts by worker and reason",
+      labelNames: ["worker", "reason"],
+      registers: [this.registry],
+    });
+
+    // #1243 — EVM reserve attestation telemetry
+    this.bridgeReserveRatio = new Gauge({
+      name: "bridge_reserve_ratio",
+      help: "On-chain EVM reserve balances divided by committed reserves",
+      labelNames: ["bridge_id", "asset_code", "chain"],
+      registers: [this.registry],
+    });
+
+    this.bridgeReserveMismatchDetected = new Gauge({
+      name: "bridge_reserve_mismatch_detected",
+      help: "1 when the reserve ratio drops below the attestation threshold, 0 otherwise",
+      labelNames: ["bridge_id", "asset_code"],
+      registers: [this.registry],
+    });
+
+    // #1245 — Bridge health telemetry
+    this.horizonCursorLastSyncTimestamp = new Gauge({
+      name: "horizon_cursor_last_sync_timestamp",
+      help: "Unix timestamp of the last successful Horizon cursor sync",
+      labelNames: ["cursor_key"],
       registers: [this.registry],
     });
 
@@ -360,6 +458,38 @@ class MetricsService {
       name: "websocket_messages_total",
       help: "Total number of WebSocket messages",
       labelNames: ["type", "direction"],
+      registers: [this.registry],
+    });
+
+    // #1058 — Request Sampling Evaluations
+    this.samplingRuleEvaluationsTotal = new Counter({
+      name: "sampling_rule_evaluations_total",
+      help: "Total number of sampling rule evaluations",
+      labelNames: ["matched"],
+      registers: [this.registry],
+    });
+
+    // #1059 — Error Catalog Lookups
+    this.errorCatalogLookupsTotal = new Counter({
+      name: "error_catalog_lookups_total",
+      help: "Total number of error catalog lookups",
+      labelNames: ["found"],
+      registers: [this.registry],
+    });
+
+    // #1060 — Change Requests by Status
+    this.changeRequestsTotal = new Counter({
+      name: "change_requests_total",
+      help: "Total number of change request status transitions",
+      labelNames: ["status"],
+      registers: [this.registry],
+    });
+
+    // #1061 — Config Rollbacks
+    this.configRollbacksTotal = new Counter({
+      name: "config_rollbacks_total",
+      help: "Total number of config rollback applications",
+      labelNames: ["success"],
       registers: [this.registry],
     });
 
@@ -456,6 +586,17 @@ class MetricsService {
     }
     
     this.queueJobDuration.observe({ queue_name: queueName, job_type: jobType }, duration);
+  }
+
+  /**
+   * Update bullmq queue metrics
+   */
+  updateBullQueueMetrics(queueCounts: Record<string, any>) {
+    for (const [queueName, counts] of Object.entries(queueCounts)) {
+      if (counts.waiting !== undefined) this.bullQueueWaitingTotal.set({ queue_name: queueName }, counts.waiting);
+      if (counts.failed !== undefined) this.bullQueueFailedTotal.set({ queue_name: queueName }, counts.failed);
+      if (counts.active !== undefined) this.bullQueueActiveTotal.set({ queue_name: queueName }, counts.active);
+    }
   }
 
   /**

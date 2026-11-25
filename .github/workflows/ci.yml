@@ -11,9 +11,82 @@ env:
   CACHE_VERSION: v1
 
 jobs:
+  migration-validation:
+    name: Database migration validation
+    runs-on: ubuntu-latest
+    env:
+      NODE_ENV: test
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: bridge_watch_migration_test
+      POSTGRES_USER: bridge_watch
+      POSTGRES_PASSWORD: test_password
+
+    services:
+      postgres:
+        image: timescale/timescaledb:latest-pg15
+        env:
+          POSTGRES_DB: bridge_watch_migration_test
+          POSTGRES_USER: bridge_watch
+          POSTGRES_PASSWORD: test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+          cache-dependency-path: package-lock.json
+
+      - run: npm ci
+
+      - name: Validate migration filenames
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t migrations < <(git ls-files 'backend/src/database/migrations/*.ts')
+          duplicates="$(printf '%s\n' "${migrations[@]}" | xargs -n1 basename | sort | uniq -d)"
+          if [[ -n "$duplicates" ]]; then
+            echo "::error::Duplicate migration filenames detected:"
+            echo "$duplicates"
+            exit 1
+          fi
+          for migration in "${migrations[@]}"; do
+            filename="$(basename "$migration")"
+            if [[ ! "$filename" =~ ^([0-9]{3}|[0-9]{8}|[0-9]{14})_[a-z0-9_]+\.ts$ ]]; then
+              echo "::error file=$migration::Migration filename must use a 3, 8, or 14 digit prefix and snake_case name"
+              exit 1
+            fi
+          done
+
+      - name: Validate migration checksums
+        run: npm run validate:migrations
+
+      - name: Validate migration modules
+        working-directory: backend
+        run: npm run migrate:validate
+
+      - name: Apply, roll back, and reapply all migrations
+        working-directory: backend
+        run: |
+          npm run migrate:up
+          npm run migrate:rollback:all
+          npm run migrate:up
+
   # Node.js Job for Backend & Frontend
   node-ci:
     runs-on: ubuntu-latest
+    env:
+      COMMAND_LOG_DIR: ${{ runner.temp }}/bridge-watch-command-logs/node-ci
+      COMMAND_LOG_ARCHIVE_DIR: ${{ runner.temp }}/bridge-watch-command-log-archives
 
     services:
       postgres:
@@ -43,6 +116,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate k8s secrets are SOPS-encrypted
+        run: |
+          if [ -f k8s/secret.yaml ]; then
+            if ! grep -q '^sops:' k8s/secret.yaml; then
+              echo "k8s/secret.yaml is not SOPS-encrypted (missing sops: metadata)."
+              exit 1
+            fi
+            echo "k8s/secret.yaml contains sops metadata"
+          else
+            echo "k8s/secret.yaml not found — skipping SOPS check"
+          fi
+
+      - name: Initialize command log archive
+        run: |
+          mkdir -p "$COMMAND_LOG_DIR"
+          printf 'label\tcommand\tlog_file\n' > "$COMMAND_LOG_DIR/COMMANDS.tsv"
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -64,16 +154,34 @@ jobs:
             ${{ runner.os }}-backend-cache-${{ env.CACHE_VERSION }}-
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          set -o pipefail
+          printf 'install-dependencies\tnpm ci\tnpm-ci.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm ci 2>&1 | tee "$COMMAND_LOG_DIR/npm-ci.log"
+
+      - name: Validate API compatibility contract
+        run: npm run check:api-contract
 
       - name: Lint backend
-        run: npm --workspace=backend run lint
+        run: |
+          set -o pipefail
+          printf 'lint-backend\tnpm --workspace=backend run lint\tbackend-lint.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm --workspace=backend run lint 2>&1 | tee "$COMMAND_LOG_DIR/backend-lint.log"
+
+      - name: Validate API fixtures
+        run: npm --workspace=backend run fixtures:validate
 
       - name: Build backend
-        run: npm --workspace=backend run build
+        run: |
+          set -o pipefail
+          printf 'build-backend\tnpm --workspace=backend run build\tbackend-build.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm --workspace=backend run build 2>&1 | tee "$COMMAND_LOG_DIR/backend-build.log"
 
       - name: Run migrations
-        run: npm --workspace=backend run migrate
+        run: |
+          set -o pipefail
+          printf 'run-migrations\tnpm --workspace=backend run migrate\tbackend-migrate.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm --workspace=backend run migrate 2>&1 | tee "$COMMAND_LOG_DIR/backend-migrate.log"
         env:
           NODE_ENV: test
           POSTGRES_HOST: localhost
@@ -83,7 +191,10 @@ jobs:
           POSTGRES_PASSWORD: test_password
 
       - name: Run backend tests
-        run: npm --workspace=backend run test -- --coverage
+        run: |
+          set -o pipefail
+          printf 'backend-tests\tnpm --workspace=backend run test -- --coverage\tbackend-test.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm --workspace=backend run test -- --coverage 2>&1 | tee "$COMMAND_LOG_DIR/backend-test.log"
         env:
           NODE_ENV: test
           POSTGRES_HOST: localhost
@@ -105,8 +216,13 @@ jobs:
           key: ${{ steps.backend-cache-restore.outputs.cache-primary-key }}
 
       - name: Backend cache report
+        if: always()
         run: |
-          echo "backend_cache_hit=${{ steps.backend-cache-restore.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
+          set -o pipefail
+          {
+            echo "backend_cache_hit=${{ steps.backend-cache-restore.outputs.cache-hit }}"
+            echo "command_log_archive_policy=30-day GitHub Actions artifact; see docs/infra/command-log-archive.md"
+          } 2>&1 | tee "$COMMAND_LOG_DIR/backend-cache-report.log" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage reports
         uses: codecov/codecov-action@v4
@@ -116,12 +232,88 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
         continue-on-error: true
 
-  frontend:
-    name: Frontend Build
+      - name: Compress command logs
+        if: always()
+        id: archive-command-logs
+        run: bash scripts/archive-command-logs.sh
+
+      - name: Upload command log archive
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.COMMAND_LOG_ARCHIVE_NAME }}
+          path: ${{ env.COMMAND_LOG_ARCHIVE }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  sdk:
+    name: SDK Build & Test
     runs-on: ubuntu-latest
+    env:
+      COMMAND_LOG_DIR: ${{ runner.temp }}/bridge-watch-command-logs/sdk
+      COMMAND_LOG_ARCHIVE_DIR: ${{ runner.temp }}/bridge-watch-command-log-archives
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Initialize command log archive
+        run: |
+          mkdir -p "$COMMAND_LOG_DIR"
+          printf 'label\tcommand\tlog_file\n' > "$COMMAND_LOG_DIR/COMMANDS.tsv"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: |
+          set -o pipefail
+          printf 'install-dependencies\tnpm ci\tnpm-ci.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm ci 2>&1 | tee "$COMMAND_LOG_DIR/npm-ci.log"
+
+      - name: Build SDK
+        run: |
+          set -o pipefail
+          printf 'build-sdk\tnpm --workspace=sdk run build\tsdk-build.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm --workspace=sdk run build 2>&1 | tee "$COMMAND_LOG_DIR/sdk-build.log"
+
+      - name: Test SDK
+        run: |
+          set -o pipefail
+          printf 'test-sdk\tnpm --workspace=sdk run test\tsdk-test.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm --workspace=sdk run test 2>&1 | tee "$COMMAND_LOG_DIR/sdk-test.log"
+
+      - name: Compress command logs
+        if: always()
+        id: archive-command-logs
+        run: bash scripts/archive-command-logs.sh
+
+      - name: Upload command log archive
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.COMMAND_LOG_ARCHIVE_NAME }}
+          path: ${{ env.COMMAND_LOG_ARCHIVE }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  frontend:
+    name: Frontend Build
+    runs-on: ubuntu-latest
+    env:
+      COMMAND_LOG_DIR: ${{ runner.temp }}/bridge-watch-command-logs/frontend
+      COMMAND_LOG_ARCHIVE_DIR: ${{ runner.temp }}/bridge-watch-command-log-archives
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize command log archive
+        run: |
+          mkdir -p "$COMMAND_LOG_DIR"
+          printf 'label\tcommand\tlog_file\n' > "$COMMAND_LOG_DIR/COMMANDS.tsv"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -145,19 +337,112 @@ jobs:
             ${{ runner.os }}-frontend-cache-${{ env.CACHE_VERSION }}-
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          set -o pipefail
+          printf 'install-dependencies\tnpm ci\tnpm-ci.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm ci 2>&1 | tee "$COMMAND_LOG_DIR/npm-ci.log"
 
       - name: Lint
-        run: npm run lint
+        run: |
+          set -o pipefail
+          printf 'frontend-lint\tnpm --workspace=frontend run lint\tfrontend-lint.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm --workspace=frontend run lint 2>&1 | tee "$COMMAND_LOG_DIR/frontend-lint.log"
 
       - name: Build
-        run: npm run build
+        run: |
+          set -o pipefail
+          printf 'frontend-build\tnpm --workspace=frontend run build\tfrontend-build.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm --workspace=frontend run build 2>&1 | tee "$COMMAND_LOG_DIR/frontend-build.log"
+
+      # --- Frontend bundle size tracking (#1341) ---
+      # Captures vite build output size, compares against the checked-in
+      # baseline (frontend/.bundle-size-baseline.json), warns at +500KB and
+      # fails at +1MB, and posts the diff as a PR comment.
+      - name: Bundle size report
+        id: bundle-size
+        run: |
+          set -o pipefail
+          printf 'bundle-size\tnode scripts/check-bundle-size.mjs\tbundle-size.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          node scripts/check-bundle-size.mjs 2>&1 | tee "$COMMAND_LOG_DIR/bundle-size.log"
+        continue-on-error: true
+
+      - name: Check bundle size budget
+        run: |
+          FAIL="$(cat /tmp/bundle-size.json 2>/dev/null | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{console.log(JSON.parse(d).fail)}catch{console.log('false')}})" || echo false)"
+          if [ "$FAIL" = "true" ]; then
+            echo "::error::Frontend bundle grew by more than 1MB over baseline. Run 'npm --workspace=frontend run bundle:size' locally and justify or reduce the increase."
+            exit 1
+          fi
+
+      - name: Post bundle size PR comment
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let body = '### Frontend bundle size\n\nBundle size report unavailable (build may have failed).';
+            try {
+              body = fs.readFileSync('/tmp/bundle-size.md', 'utf8');
+            } catch {}
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const marker = '<!-- bridge-watch-bundle-size -->';
+            const full = `${marker}\n${body}`;
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body: full,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: full,
+              });
+            }
+
+      - name: Upload bundle size report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-bundle-size
+          path: |
+            /tmp/bundle-size.json
+            /tmp/bundle-size.md
+            frontend/dist/**/.vite/manifest.json
+          retention-days: 30
+          if-no-files-found: warn
 
       - name: Storybook build
-        run: npm --workspace=frontend run build-storybook
+        run: |
+          set -o pipefail
+          printf 'storybook-build\tnpm --workspace=frontend run build-storybook\tstorybook-build.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm --workspace=frontend run build-storybook 2>&1 | tee "$COMMAND_LOG_DIR/storybook-build.log"
 
       - name: Test
-        run: npm run test
+        run: |
+          set -o pipefail
+          printf 'frontend-test\tnpm --workspace=frontend run test\tfrontend-test.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm --workspace=frontend run test 2>&1 | tee "$COMMAND_LOG_DIR/frontend-test.log"
+
+      - name: Accessibility tests (axe-core)
+        run: |
+          set -o pipefail
+          printf 'frontend-a11y\tnpm --workspace=frontend run test:a11y\tfrontend-a11y.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm --workspace=frontend run test:a11y 2>&1 | tee "$COMMAND_LOG_DIR/frontend-a11y.log"
+
+      - name: Visual Regression Tests
+        run: |
+          set -o pipefail
+          printf 'visual-regression\tnpm --workspace=frontend run test:visual\tvisual-regression.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          npm --workspace=frontend run test:visual 2>&1 | tee "$COMMAND_LOG_DIR/visual-regression.log"
         continue-on-error: true
 
       - name: Save frontend build and test caches
@@ -172,22 +457,48 @@ jobs:
           key: ${{ steps.frontend-cache-restore.outputs.cache-primary-key }}
 
       - name: Frontend cache report
+        if: always()
         run: |
-          echo "frontend_cache_hit=${{ steps.frontend-cache-restore.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
+          set -o pipefail
+          echo "frontend_cache_hit=${{ steps.frontend-cache-restore.outputs.cache-hit }}" 2>&1 | tee "$COMMAND_LOG_DIR/frontend-cache-report.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compress command logs
+        if: always()
+        id: archive-command-logs
+        run: bash scripts/archive-command-logs.sh
+
+      - name: Upload command log archive
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.COMMAND_LOG_ARCHIVE_NAME }}
+          path: ${{ env.COMMAND_LOG_ARCHIVE }}
+          retention-days: 30
+          if-no-files-found: warn
 
   # Rust Job for Smart Contracts
   rust-ci:
     runs-on: ubuntu-latest
+    env:
+      COMMAND_LOG_DIR: ${{ runner.temp }}/bridge-watch-command-logs/rust-ci
+      COMMAND_LOG_ARCHIVE_DIR: ${{ runner.temp }}/bridge-watch-command-log-archives
     defaults:
       run:
         working-directory: contracts
     steps:
       - uses: actions/checkout@v4
 
+      - name: Initialize command log archive
+        working-directory: .
+        run: |
+          mkdir -p "$COMMAND_LOG_DIR"
+          printf 'label\tcommand\tlog_file\n' > "$COMMAND_LOG_DIR/COMMANDS.tsv"
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
 
       - name: Cache dependencies
         uses: actions/cache@v4
@@ -201,17 +512,66 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('contracts/Cargo.lock') }}
 
       - name: Format Check
-        run: cargo fmt --all -- --check
-        continue-on-error: true
+        run: |
+          set -o pipefail
+          printf 'cargo-fmt\tcargo fmt --all -- --check\tcargo-fmt.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          cargo fmt --all -- --check 2>&1 | tee "$COMMAND_LOG_DIR/cargo-fmt.log"
 
       - name: Lint (Clippy)
-        run: cargo clippy -- -D warnings
-        continue-on-error: true
+        run: |
+          set -o pipefail
+          printf 'cargo-clippy\tcargo clippy -- -D warnings\tcargo-clippy.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          cargo clippy -- -D warnings 2>&1 | tee "$COMMAND_LOG_DIR/cargo-clippy.log"
 
       - name: Build
-        run: cargo build --verbose
-        continue-on-error: true
+        run: |
+          set -o pipefail
+          printf 'cargo-build\tcargo build --verbose\tcargo-build.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          cargo build --verbose 2>&1 | tee "$COMMAND_LOG_DIR/cargo-build.log"
 
       - name: Test
-        run: cargo test --verbose
-        continue-on-error: true
+        run: |
+          set -o pipefail
+          printf 'cargo-test\tcargo test --verbose\tcargo-test.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          cargo test --verbose 2>&1 | tee "$COMMAND_LOG_DIR/cargo-test.log"
+
+      # Soroban rejects contract uploads above 64 KiB (network setting
+      # contract_max_size_bytes = 65536), so gate on raw size; gzip size is
+      # reported for trend tracking.
+      - name: WASM Size Profile
+        run: |
+          set -o pipefail
+          printf 'wasm-size\tcargo build --workspace --target wasm32-unknown-unknown --release\twasm-size.log\n' >> "$COMMAND_LOG_DIR/COMMANDS.tsv"
+          {
+            cargo build --workspace --target wasm32-unknown-unknown --release
+            limit=65536
+            status=0
+            echo "| Contract | Raw (bytes) | Gzip (bytes) | Limit |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+            for wasm in target/wasm32-unknown-unknown/release/*.wasm; do
+              raw=$(stat -c %s "$wasm")
+              gz=$(gzip -9 -c "$wasm" | wc -c)
+              echo "$(basename "$wasm"): raw=${raw} gzip=${gz} limit=${limit}"
+              echo "| $(basename "$wasm") | ${raw} | ${gz} | ${limit} |" >> "$GITHUB_STEP_SUMMARY"
+              if [ "$raw" -gt "$limit" ]; then
+                echo "::error file=$wasm::$(basename "$wasm") is ${raw} bytes, exceeds Soroban limit of ${limit}"
+                status=1
+              fi
+            done
+            exit $status
+          } 2>&1 | tee "$COMMAND_LOG_DIR/wasm-size.log"
+
+      - name: Compress command logs
+        if: always()
+        id: archive-command-logs
+        working-directory: .
+        run: bash scripts/archive-command-logs.sh
+
+      - name: Upload command log archive
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.COMMAND_LOG_ARCHIVE_NAME }}
+          path: ${{ env.COMMAND_LOG_ARCHIVE }}
+          retention-days: 30
+          if-no-files-found: warn

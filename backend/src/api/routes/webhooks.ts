@@ -15,6 +15,9 @@ interface CreateEndpointBody {
   eventTypes?: WebhookEventType[];
   isBatchDeliveryEnabled?: boolean;
   batchWindowMs?: number;
+  retryBackoffMultiplier?: number;
+  retryMaxDelayMs?: number;
+  retryJitterRatio?: number;
 }
 
 interface UpdateEndpointBody {
@@ -27,6 +30,9 @@ interface UpdateEndpointBody {
   eventTypes?: WebhookEventType[];
   isBatchDeliveryEnabled?: boolean;
   batchWindowMs?: number;
+  retryBackoffMultiplier?: number;
+  retryMaxDelayMs?: number;
+  retryJitterRatio?: number;
 }
 
 interface EndpointParams {
@@ -217,6 +223,23 @@ export async function webhooksRoutes(server: FastifyInstance) {
     }
   );
 
+  // Get retry timeline for a delivery (status plus ordered attempts)
+  server.get<{ Params: { deliveryId: string } }>(
+    "/deliveries/:deliveryId/timeline",
+    async (request: FastifyRequest<{ Params: { deliveryId: string } }>, reply: FastifyReply) => {
+      try {
+        const timeline = await webhookService.getDeliveryTimeline(request.params.deliveryId);
+        if (!timeline) {
+          return reply.code(404).send({ error: "Delivery not found" });
+        }
+        return timeline;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Failed to get delivery timeline";
+        return reply.code(500).send({ error: message });
+      }
+    }
+  );
+
   // Get webhook history
   server.get<{ Params: { endpointId: string }; Querystring: { limit?: number } }>(
     "/endpoints/:endpointId/history",
@@ -259,6 +282,76 @@ export async function webhooksRoutes(server: FastifyInstance) {
       } catch (error) {
         const message = error instanceof Error ? error.message : "Failed to send test webhook";
         return reply.code(400).send({ error: message });
+      }
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // CIRCUIT BREAKER
+  // ---------------------------------------------------------------------------
+
+  // Get circuit breaker status for an endpoint
+  server.get<{ Params: EndpointParams }>(
+    "/endpoints/:id/circuit-breaker",
+    async (request: FastifyRequest<{ Params: EndpointParams }>, reply: FastifyReply) => {
+      const endpoint = await webhookService.getEndpoint(request.params.id);
+      if (!endpoint) {
+        return reply.code(404).send({ error: "Webhook endpoint not found" });
+      }
+      return webhookService.getCircuitBreakerState(endpoint);
+    }
+  );
+
+  // Manually reset the circuit breaker for an endpoint
+  server.post<{ Params: EndpointParams }>(
+    "/endpoints/:id/circuit-breaker/reset",
+    async (request: FastifyRequest<{ Params: EndpointParams }>, reply: FastifyReply) => {
+      try {
+        const endpoint = await webhookService.resetCircuitBreaker(request.params.id);
+        if (!endpoint) {
+          return reply.code(404).send({ error: "Webhook endpoint not found" });
+        }
+        return {
+          message: "Circuit breaker reset successfully",
+          endpoint,
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Failed to reset circuit breaker";
+        return reply.code(400).send({ error: message });
+      }
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // BATCH BUFFER
+  // ---------------------------------------------------------------------------
+
+  // Get live status of all open batch windows (or one endpoint's window)
+  server.get<{ Querystring: { endpointId?: string } }>(
+    "/batch-buffer",
+    async (request: FastifyRequest<{ Querystring: { endpointId?: string } }>, reply: FastifyReply) => {
+      const { endpointId } = request.query;
+      const status = webhookService.getBatchBufferStatus(endpointId);
+      if (endpointId && status === null) {
+        return reply.code(404).send({ error: "No open batch window for this endpoint" });
+      }
+      return { status };
+    }
+  );
+
+  // Manually flush the batch buffer for an endpoint before the window expires
+  server.post<{ Params: EndpointParams }>(
+    "/endpoints/:id/flush-batch",
+    async (request: FastifyRequest<{ Params: EndpointParams }>, reply: FastifyReply) => {
+      try {
+        const result = await webhookService.flushBatchBuffer(request.params.id);
+        if (result.flushed === 0) {
+          return reply.code(404).send({ error: "No buffered events for this endpoint" });
+        }
+        return { flushed: result.flushed, message: `Dispatched ${result.flushed} buffered event(s) as a single batch` };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Failed to flush batch buffer";
+        return reply.code(500).send({ error: message });
       }
     }
   );

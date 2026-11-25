@@ -3,6 +3,38 @@ import Redis from "ioredis";
 import { TelegramBotService, AlertEvent } from "../../src/services/telegram.bot.service.js";
 import { escapeTelegramMarkdown, formatAlertMessage } from "../../src/services/formatters/telegram.formatter.js";
 
+// Mock telegraf to prevent network requests
+vi.mock("telegraf", () => {
+  const mockTelegram = {
+    sendMessage: vi.fn().mockResolvedValue({}),
+    setWebhook: vi.fn().mockResolvedValue(true),
+    getWebhookInfo: vi.fn().mockResolvedValue({ url: "", pending_update_count: 0 }),
+    deleteWebhook: vi.fn().mockResolvedValue(true),
+    getMe: vi.fn().mockResolvedValue({ username: "test_bot", id: 123456 }),
+  };
+
+  class BotMock {
+    telegram = mockTelegram;
+    use = vi.fn();
+    command = vi.fn();
+    action = vi.fn();
+    stop = vi.fn().mockResolvedValue(true);
+    webhookCallback = vi.fn().mockReturnValue(() => {});
+  }
+
+  return {
+    Telegraf: BotMock,
+    Context: class {},
+    Markup: {
+      inlineKeyboard: vi.fn().mockReturnValue({}),
+      button: {
+        callback: vi.fn().mockReturnValue({}),
+      },
+    },
+  };
+});
+
+
 // Mock configuration
 vi.mock("../../src/config/index.js", () => ({
   config: {
@@ -32,18 +64,39 @@ vi.mock("../../src/utils/logger.js", () => ({
   },
 }));
 
-// Mock database
-const mockDb = {
-  insert: vi.fn().mockReturnThis(),
-  where: vi.fn().mockReturnThis(),
-  update: vi.fn().mockReturnThis(),
-  delete: vi.fn().mockReturnThis(),
-  first: vi.fn().mockResolvedValue(null),
-  select: vi.fn().mockReturnThis(),
-  orderBy: vi.fn().mockReturnThis(),
-  limit: vi.fn().mockResolvedValue([]),
-  raw: vi.fn().mockResolvedValue(null),
+// Mock database query builder
+const mockDbObj = {
+  insert: vi.fn(),
+  where: vi.fn(),
+  whereRaw: vi.fn(),
+  whereIn: vi.fn(),
+  update: vi.fn(),
+  delete: vi.fn(),
+  first: vi.fn(),
+  select: vi.fn(),
+  orderBy: vi.fn(),
+  limit: vi.fn(),
+  raw: vi.fn(),
+  count: vi.fn(),
 };
+
+// Make chainable methods return mockDbObj by default
+mockDbObj.insert.mockReturnValue(mockDbObj);
+mockDbObj.where.mockReturnValue(mockDbObj);
+mockDbObj.whereRaw.mockReturnValue(mockDbObj);
+mockDbObj.whereIn.mockReturnValue(mockDbObj);
+mockDbObj.update.mockReturnValue(mockDbObj);
+mockDbObj.delete.mockReturnValue(mockDbObj);
+mockDbObj.first.mockResolvedValue(null);
+mockDbObj.select.mockReturnValue(mockDbObj);
+mockDbObj.orderBy.mockReturnValue(mockDbObj);
+mockDbObj.limit.mockResolvedValue([]);
+mockDbObj.raw.mockResolvedValue(null);
+mockDbObj.count.mockReturnValue(mockDbObj);
+
+// mockDb is a function returning the query builder, and also acts as the query builder itself
+const mockDb = vi.fn().mockImplementation(() => mockDbObj) as any;
+Object.assign(mockDb, mockDbObj);
 
 vi.mock("../../src/database/connection.js", () => ({
   getDatabase: () => mockDb,
@@ -78,6 +131,45 @@ describe("TelegramBotService", () => {
     }
   });
 
+  describe("Command routing", () => {
+    const commandHandler = (service: TelegramBotService, name: string) => {
+      const bot = (service as any).bot;
+      const registration = bot.command.mock.calls.find(
+        ([registeredName]: [string]) => registeredName === name,
+      );
+      expect(registration, `/${name} should be registered`).toBeDefined();
+      return registration![1];
+    };
+
+    it("routes /help and returns the command list", async () => {
+      const replyWithMarkdown = vi.fn();
+      await commandHandler(telegramService, "help")({ replyWithMarkdown });
+      expect(replyWithMarkdown).toHaveBeenCalledWith(
+        expect.stringContaining("/status"),
+      );
+    });
+
+    it("routes /status to the system status response", async () => {
+      vi.spyOn(telegramService as any, "getSystemStatus").mockResolvedValue(
+        "Bridge Watch is healthy",
+      );
+      const replyWithMarkdown = vi.fn();
+      await commandHandler(telegramService, "status")({ replyWithMarkdown });
+      expect(replyWithMarkdown).toHaveBeenCalledWith("Bridge Watch is healthy");
+    });
+
+    it("rejects /broadcast from an unauthorized chat", async () => {
+      vi.spyOn(telegramService as any, "isAdminChat").mockResolvedValue(false);
+      const reply = vi.fn();
+      await commandHandler(telegramService, "broadcast")({
+        chat: { id: 999 },
+        message: { text: "/broadcast maintenance" },
+        reply,
+      });
+      expect(reply).toHaveBeenCalledWith(expect.stringContaining("Unauthorized"));
+    });
+  });
+
   describe("Message Formatting", () => {
     it("should escape special Markdown V2 characters", () => {
       const input = "Test *bold* and _italic_ [link](url)";
@@ -106,8 +198,8 @@ describe("TelegramBotService", () => {
       expect(message).toContain("CRITICAL ALERT");
       expect(message).toContain("USDC");
       expect(message).toContain("Price Change");
-      expect(message).toContain("1.05");
-      expect(message).toContain("1.02");
+      expect(message).toContain("1\\.05");
+      expect(message).toContain("1\\.02");
     });
 
     it("should not exceed 4096 character limit", () => {
@@ -233,7 +325,7 @@ describe("TelegramBotService", () => {
       };
 
       mockDb.where.mockReturnThis();
-      mockDb.limit.mockResolvedValue([
+      mockDb.whereRaw.mockResolvedValue([
         {
           id: "sub-1",
           chat_id: "123",
@@ -247,9 +339,7 @@ describe("TelegramBotService", () => {
       ]);
 
       // Should format message correctly
-      await expect(async () => {
-        await telegramService.deliverAlert(alert);
-      }).resolves.not.toThrow();
+      await expect(telegramService.deliverAlert(alert)).resolves.not.toThrow();
     });
 
     it("should handle paused delivery", async () => {
@@ -307,11 +397,11 @@ describe("TelegramBotService", () => {
       mockDb.first.mockRejectedValue(new Error("DB Error"));
 
       // Service should not crash on DB errors
-      expect(async () => {
-        await telegramService.updateSubscription("chat-123", {
+      await expect(
+        telegramService.updateSubscription("chat-123", {
           severities: ["critical"],
-        });
-      }).resolves.not.toThrow();
+        })
+      ).resolves.not.toThrow();
     });
   });
 
@@ -440,8 +530,8 @@ describe("Message Formatter Utilities", () => {
       };
 
       const message = formatAlertMessage(alert);
-      expect(message).toContain("2.5");
-      expect(message).toContain("1.5");
+      expect(message).toContain("2\\.5");
+      expect(message).toContain("1\\.5");
     });
 
     it("should use correct emoji for each priority level", () => {
@@ -469,6 +559,136 @@ describe("Message Formatter Utilities", () => {
         const message = formatAlertMessage(alert);
         expect(message).toContain(expectedEmojis[index]);
       });
+    });
+  });
+
+  describe("deliverAlert", () => {
+    it("should deliver alert to all subscribers", async () => {
+      const service = new TelegramBotService({
+        botToken: "test-token",
+        redisUrl: "redis://localhost:6379",
+        enabled: true,
+      });
+
+      const alert: AlertEvent = {
+        id: "alert-1",
+        ruleId: "rule-1",
+        assetCode: "BTC",
+        alertType: "price_deviation",
+        priority: "high",
+        triggeredValue: 50000,
+        threshold: 48000,
+        metric: "price",
+        time: new Date(),
+      };
+
+      // Mock getSubscribersForAlert
+      vi.spyOn(service as any, "getSubscribersForAlert").mockResolvedValue([
+        { chatId: "123456", active: true },
+      ]);
+
+      // Mock sendMessageWithRateLimit
+      const sendSpy = vi
+        .spyOn(service as any, "sendMessageWithRateLimit")
+        .mockResolvedValue(true);
+
+      await service.deliverAlert(alert);
+
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("should skip delivery when no subscribers", async () => {
+      const service = new TelegramBotService({
+        botToken: "test-token",
+        redisUrl: "redis://localhost:6379",
+        enabled: true,
+      });
+
+      const alert: AlertEvent = {
+        id: "alert-1",
+        ruleId: "rule-1",
+        assetCode: "BTC",
+        alertType: "price_deviation",
+        priority: "high",
+        triggeredValue: 50000,
+        threshold: 48000,
+        metric: "price",
+        time: new Date(),
+      };
+
+      vi.spyOn(service as any, "getSubscribersForAlert").mockResolvedValue([]);
+
+      const sendSpy = vi.spyOn(service as any, "sendMessageWithRateLimit");
+
+      await service.deliverAlert(alert);
+
+      expect(sendSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("updateSubscription", () => {
+    it("should update subscription filters", async () => {
+      const service = new TelegramBotService({
+        botToken: "test-token",
+        redisUrl: "redis://localhost:6379",
+        enabled: true,
+      });
+
+      const updateSpy = vi.fn().mockResolvedValue(true);
+      (service as any).redis = { set: updateSpy };
+
+      await service.updateSubscription("123456", {
+        assets: ["BTC", "ETH"],
+        priorities: ["high", "critical"],
+      });
+
+      expect(updateSpy).toHaveBeenCalled();
+    });
+  });
+
+  describe("getSystemStatus", () => {
+    it("should return system status string", async () => {
+      const service = new TelegramBotService({
+        botToken: "test-token",
+        redisUrl: "redis://localhost:6379",
+        enabled: true,
+      });
+
+      vi.spyOn(service as any, "getRecentAlerts").mockResolvedValue([]);
+
+      const status = await (service as any).getSystemStatus();
+      expect(typeof status).toBe("string");
+    });
+  });
+
+  describe("getRecentAlerts", () => {
+    it("should return recent alerts with limit", async () => {
+      const service = new TelegramBotService({
+        botToken: "test-token",
+        redisUrl: "redis://localhost:6379",
+        enabled: true,
+      });
+
+      const mockAlerts = [
+        {
+          id: "alert-1",
+          ruleId: "rule-1",
+          assetCode: "BTC",
+          alertType: "price_deviation",
+          priority: "high",
+          triggeredValue: 50000,
+          threshold: 48000,
+          metric: "price",
+          time: new Date(),
+        },
+      ];
+
+      (service as any).redis = {
+        lrange: vi.fn().mockResolvedValue(mockAlerts.map((a) => JSON.stringify(a))),
+      };
+
+      const alerts = await (service as any).getRecentAlerts(5);
+      expect(alerts).toHaveLength(1);
     });
   });
 });

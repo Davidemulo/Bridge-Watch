@@ -8,6 +8,7 @@
 import type { Knex } from "knex";
 import { OutboxProducer } from "./eventProducer.js";
 import { logger } from "../utils/logger.js";
+import { config } from "../config/index.js";
 
 // Example 1: Alert Service Migration
 // BEFORE: Direct webhook dispatch (non-transactional)
@@ -283,7 +284,7 @@ export class OutboxAdminRotationServiceExample {
         await this.outboxProducer.publishTransactional(tx, {
           aggregateType: "Security",
           aggregateId: `security-event-${Date.now()}`,
-          eventType: "security.admin_added",
+          eventType: "security.admin_added" as any,
           payload: {
             eventType: "privileged_admin_added",
             actorId,
@@ -311,7 +312,7 @@ export class LegacyDiscordService {
     const response = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
       method: "POST",
       headers: {
-        "Authorization": `Bot ${process.env.DISCORD_BOT_TOKEN}`,
+        "Authorization": `Bot ${config.DISCORD_BOT_TOKEN}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ embeds: [embed] }),
@@ -521,6 +522,7 @@ export class OutboxMigrationUtils {
     let offset = 0;
     let processedCount = 0;
 
+    // eslint-disable-next-line no-constant-condition
     while (true) {
       const rows = await db(tableName)
         .select("*")
@@ -537,7 +539,7 @@ export class OutboxMigrationUtils {
           await outboxProducer.publishTransactional(tx, {
             aggregateType: eventMapping.aggregateType,
             aggregateId: row[eventMapping.aggregateIdColumn],
-            eventType: eventMapping.eventType,
+            eventType: eventMapping.eventType as any,
             payload: eventMapping.payloadMapper(row),
             metadata: {
               migratedFrom: tableName,

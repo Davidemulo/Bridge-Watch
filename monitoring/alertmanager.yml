@@ -1,6 +1,16 @@
 global:
   resolve_timeout: 5m
 
+# A firing alert at a higher severity suppresses duplicate lower-severity
+# notifications for the same bridge/asset while the incident is active.
+inhibit_rules:
+  - source_matchers: ['severity="critical"']
+    target_matchers: ['severity=~"warning|info"']
+    equal: ['alertname', 'service', 'team', 'bridge', 'asset']
+  - source_matchers: ['severity="warning"']
+    target_matchers: ['severity="info"']
+    equal: ['alertname', 'service', 'team', 'bridge', 'asset']
+
 route:
   receiver: default-slack
   group_by: ["alertname", "service", "team"]
@@ -13,11 +23,28 @@ route:
       receiver: pagerduty
       continue: true
     - matchers:
+        - severity="warning"
+      receiver: default-slack
+      continue: true
+    - matchers:
+        - severity="info"
+      receiver: default-slack
+      continue: true
+    # #1245 — Bridge health anomalies also dispatch to Discord and Telegram
+    - matchers:
+        - alertname=~"BridgeReserveMismatchDetected|HorizonCursorLagHigh|DbPoolExhaustionWarning|CircuitBreakerTripped"
+      receiver: bridge-dispatch
+      continue: true
+    - matchers:
         - team="bridge"
       receiver: bridge-team
     - matchers:
         - team="api"
       receiver: api-team
+    # Route for when bull_queue_failed_total grows rapidly
+    - matchers:
+        - alertname="BullQueueFailedGrowingRapidly"
+      receiver: default-slack
 
 receivers:
   - name: default-slack
@@ -44,4 +71,14 @@ receivers:
     slack_configs:
       - api_url: "https://hooks.slack.com/services/REPLACE/ME"
         channel: "#api-alerts"
+        send_resolved: true
+
+  # #1245 — Discord and Telegram dispatch channels for bridge health alerts
+  - name: bridge-dispatch
+    discord_configs:
+      - url: "https://discord.com/api/webhooks/REPLACE/ME"
+        send_resolved: true
+    telegram_configs:
+      - bot_token: "REPLACE_WITH_TELEGRAM_BOT_TOKEN"
+        chat_id: -1000000000000
         send_resolved: true

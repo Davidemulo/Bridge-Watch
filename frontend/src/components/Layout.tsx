@@ -5,7 +5,10 @@ import { Breadcrumb } from "./Breadcrumb";
 import { ComponentErrorBoundary } from "./ErrorBoundary";
 import ShortcutHelp from "./ShortcutHelp";
 import MaintenanceBanner from "./MaintenanceBanner";
+import OfflineIndicator from "./OfflineIndicator";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
+import { MetricsSidebar } from "./MetricsSidebar";
+import { useMetricsSidebarStore } from "../stores/metricsSidebarStore";
 
 export default function Layout() {
   const { pathname } = useLocation();
@@ -28,20 +31,28 @@ export default function Layout() {
 
   useKeyboardShortcuts({ onOpenHelp: openHelp, onOpenSearch: openSearch });
 
+  const sidebarPinnedCount = useMetricsSidebarStore((s) => s.pinned.length);
+  const isSidebarOpen = useMetricsSidebarStore((s) => s.isOpen);
+  const isSidebarCollapsed = useMetricsSidebarStore((s) => s.isCollapsed);
+  const sidebarWidth = sidebarPinnedCount > 0 && isSidebarOpen && !isSidebarCollapsed ? "pr-64" : sidebarPinnedCount > 0 && isSidebarOpen ? "pr-10" : "";
+
   return (
     <div className="min-h-screen bg-stellar-dark">
       <Navbar />
+      <OfflineIndicator />
       <MaintenanceBanner />
       <main
         id="main-content"
         tabIndex={-1}
-        className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 focus:outline-none"
+        className={`max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 focus:outline-none transition-all duration-300 ${sidebarWidth}`}
       >
         {showBreadcrumbs && <Breadcrumb />}
         <ComponentErrorBoundary context="PageContent" severity="high">
           <Outlet />
         </ComponentErrorBoundary>
       </main>
+
+      {isSidebarOpen && sidebarPinnedCount > 0 && <MetricsSidebar />}
 
       <ShortcutHelp isOpen={shortcutHelpOpen} onClose={closeHelp} />
     </div>

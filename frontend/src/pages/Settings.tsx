@@ -1,14 +1,25 @@
 import { useEffect } from "react";
+import { useTranslation } from "react-i18next";
 import NotificationPreferences from "../components/NotificationPreferences";
 import AlertSuppressionControls from "../components/AlertSuppressionControls";
 import HelpTooltip from "../components/help/HelpTooltip";
 import ThemePresetsSection from "../components/settings/ThemePresetsSection";
-import { usePreferences } from "../context/PreferencesContext";
-import { useToast } from "../context/ToastContext";
+import { LanguageSwitcher } from "../components/LanguageSwitcher";
+import { usePreferences } from "../context/PreferencesContextValue";
+import { useToast } from "../context/ToastContextValue";
 import { useNotificationContext } from "../hooks/useNotificationContext";
 import { useThemeStore, selectDensity } from "../stores/themeStore";
+import { Tabs, TabList, Tab, TabPanel } from "../components/Tabs";
+import HighContrastToggle from "../components/HighContrastToggle";
+
+const refreshOptions = [
+  { value: 30000, label: "30s" },
+  { value: 60000, label: "1m" },
+  { value: 120000, label: "2m" },
+] as const;
 
 export default function Settings() {
+  const { t } = useTranslation();
   const { prefs, setPrefs } = usePreferences();
   const { showSuccess } = useToast();
   const { addNotification } = useNotificationContext();
@@ -35,14 +46,32 @@ export default function Settings() {
   return (
     <div className="space-y-density">
       <div>
-        <h1 className="text-3xl font-bold text-stellar-text-primary mb-2">Settings</h1>
+        <h1 className="text-3xl font-bold text-stellar-text-primary mb-2">
+          {t("settings.title")}
+        </h1>
         <p className="text-stellar-text-secondary">
-          Manage your application preferences, display options, and notification settings.
+          {t("settings.pageDescription")}
         </p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
         <div className="lg:col-span-2 space-y-8">
+          <section
+            className="rounded-xl border border-stellar-border bg-stellar-card p-6 space-y-4"
+            aria-labelledby="settings-language-heading"
+          >
+            <h2
+              id="settings-language-heading"
+              className="text-lg font-semibold text-stellar-text-primary"
+            >
+              {t("settings.language")}
+            </h2>
+            <p className="text-sm text-stellar-text-secondary">
+              {t("settings.languageDescription")}
+            </p>
+            <LanguageSwitcher />
+          </section>
+
           <section id="notifications" aria-labelledby="settings-notifications-heading">
             <h2
               id="settings-notifications-heading"
@@ -56,8 +85,8 @@ export default function Settings() {
                   d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"
                 />
               </svg>
-              Notification settings
-              <HelpTooltip label="Control when and how operational alerts appear in-app." />
+              {t("settings.notificationsTitle")}
+              <HelpTooltip label={t("settings.notificationsHelp")} />
             </h2>
             <NotificationPreferences />
           </section>
@@ -72,19 +101,19 @@ export default function Settings() {
           >
             <h2 id="settings-display-heading" className="text-lg font-semibold text-stellar-text-primary">
               <span className="inline-flex items-center gap-2">
-                Display
-                <HelpTooltip label="Display preferences are persisted per browser." />
+                {t("settings.displayTitle")}
+                <HelpTooltip label={t("settings.displayHelp")} />
               </span>
             </h2>
             <p className="text-sm text-stellar-text-secondary -mt-2">
-              Saved in this browser only.
+              {t("settings.displaySavedNote")}
             </p>
 
             <label className="flex items-center justify-between gap-4 cursor-pointer">
               <span className="text-stellar-text-secondary">
-                Compact number format
+                {t("settings.compactNumbers")}
                 <span className="block text-xs mt-1 text-stellar-text-secondary/80">
-                  Prefer shorter numeric labels where the UI supports it.
+                  {t("settings.compactNumbersDesc")}
                 </span>
               </span>
               <input
@@ -93,16 +122,16 @@ export default function Settings() {
                 checked={prefs.compactNumbers}
                 onChange={(e) => {
                   setPrefs({ compactNumbers: e.target.checked });
-                  showSuccess("Preference saved.");
+                  showSuccess(t("settings.preferenceSaved"));
                 }}
               />
             </label>
 
             <label className="flex items-center justify-between gap-4 cursor-pointer">
               <span className="text-stellar-text-secondary">
-                Reduce motion
+                {t("settings.reduceMotion")}
                 <span className="block text-xs mt-1 text-stellar-text-secondary/80">
-                  Minimize animations for charts and loading states.
+                  {t("settings.reduceMotionDesc")}
                 </span>
               </span>
               <input
@@ -111,28 +140,37 @@ export default function Settings() {
                 checked={prefs.reducedMotion}
                 onChange={(e) => {
                   setPrefs({ reducedMotion: e.target.checked });
-                  showSuccess("Preference saved.");
+                  showSuccess(t("settings.preferenceSaved"));
                 }}
               />
             </label>
+            <div className="flex items-center justify-between gap-4">
+              <span className="text-stellar-text-secondary">
+                High contrast mode
+                <span className="block text-xs mt-1 text-stellar-text-secondary/80">
+                  Increase text and border contrast for improved readability.
+                </span>
+              </span>
+              <HighContrastToggle />
+            </div>
             <label className="flex items-center justify-between gap-4 cursor-pointer">
               <span className="text-stellar-text-secondary">
-                UI Density
+                {t("settings.uiDensity")}
                 <span className="block text-xs mt-1 text-stellar-text-secondary/80">
-                  Adjust the spacing and size of dashboard elements.
+                  {t("settings.uiDensityDesc")}
                 </span>
               </span>
               <select
                 className="rounded-md border border-stellar-border bg-stellar-dark px-3 py-1 text-sm text-white focus:outline-none focus:ring-2 focus:ring-stellar-blue"
                 value={density}
                 onChange={(e) => {
-                  setDensity(e.target.value as any);
-                  showSuccess("Density preference updated.");
+                  setDensity(e.target.value as "compact" | "comfortable" | "spacious");
+                  showSuccess(t("settings.densityUpdated"));
                 }}
               >
-                <option value="compact">Compact</option>
-                <option value="comfortable">Comfortable</option>
-                <option value="spacious">Spacious</option>
+                <option value="compact">{t("settings.densityCompact")}</option>
+                <option value="comfortable">{t("settings.densityComfortable")}</option>
+                <option value="spacious">{t("settings.densitySpacious")}</option>
               </select>
             </label>
           </section>
@@ -143,19 +181,19 @@ export default function Settings() {
           >
             <h2 id="settings-data-heading" className="text-lg font-semibold text-stellar-text-primary">
               <span className="inline-flex items-center gap-2">
-                Data refresh
-                <HelpTooltip label="Faster refresh improves responsiveness at the cost of more API requests." />
+                {t("settings.dataRefresh")}
+                <HelpTooltip label={t("settings.dataRefreshHelp")} />
               </span>
             </h2>
             <p className="text-sm text-stellar-text-secondary">
-              Target interval for live dashboards. The app aligns polling with this preference where possible.
+              {t("settings.dataRefreshDesc")}
             </p>
             <div className="flex flex-wrap gap-2">
               <Tabs
                 activeTab={String(prefs.dataRefreshMs)}
                 onTabChange={(id) => {
                   setPrefs({ dataRefreshMs: Number(id) as 30000 | 60000 | 120000 });
-                  showSuccess("Refresh interval updated.");
+                  showSuccess(t("settings.refreshIntervalUpdated"));
                 }}
               >
                 <TabList aria-label="Data refresh interval" className="flex flex-wrap gap-2">
@@ -190,11 +228,11 @@ export default function Settings() {
                   d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a2 2 0 00-1.96 1.414l-.477 2.387a2 2 0 00.547 1.022l1.414 1.414a2 2 0 001.022.547l2.387.477a2 2 0 001.96-1.414l.477-2.387a2 2 0 00-.547-1.022l-1.414-1.414z"
                 />
               </svg>
-              Developer tools
+              {t("settings.developerTools")}
             </h2>
             <div className="bg-stellar-card border border-stellar-border rounded-lg p-6">
               <p className="text-sm text-stellar-text-secondary mb-4">
-                Trigger manual notifications to test the real-time alerting system.
+                {t("settings.developerToolsDesc")}
               </p>
               <div className="flex flex-wrap gap-3">
                 <button
@@ -202,21 +240,21 @@ export default function Settings() {
                   onClick={() => triggerTestNotification("info")}
                   className="px-4 py-2 bg-blue-500/20 text-blue-400 border border-blue-500/30 rounded-md hover:bg-blue-500/30 transition-colors text-sm font-medium"
                 >
-                  Test Info
+                  {t("settings.testInfo")}
                 </button>
                 <button
                   type="button"
                   onClick={() => triggerTestNotification("system")}
                   className="px-4 py-2 bg-stellar-blue/20 text-stellar-blue border border-stellar-blue/30 rounded-md hover:bg-stellar-blue/30 transition-colors text-sm font-medium"
                 >
-                  Test System
+                  {t("settings.testSystem")}
                 </button>
                 <button
                   type="button"
                   onClick={() => triggerTestNotification("alert")}
                   className="px-4 py-2 bg-red-500/20 text-red-400 border border-red-500/30 rounded-md hover:bg-red-500/30 transition-colors text-sm font-medium"
                 >
-                  Test Alert
+                  {t("settings.testAlert")}
                 </button>
               </div>
             </div>
@@ -225,7 +263,7 @@ export default function Settings() {
 
         <div className="space-y-6">
           <div className="bg-stellar-card border border-stellar-border rounded-lg p-6">
-            <h3 className="text-stellar-text-primary font-medium mb-2">Profile information</h3>
+            <h3 className="text-stellar-text-primary font-medium mb-2">{t("settings.profileInfo")}</h3>
             <div className="flex items-center gap-4 mb-4">
               <div className="w-12 h-12 rounded-full bg-stellar-blue flex items-center justify-center text-xl font-bold text-white">
                 JS
@@ -240,7 +278,7 @@ export default function Settings() {
               disabled
               className="w-full py-2 bg-stellar-border text-stellar-text-muted rounded-md text-sm cursor-not-allowed"
             >
-              Edit Profile (Locked)
+              {t("settings.editProfileLocked")}
             </button>
           </div>
         </div>

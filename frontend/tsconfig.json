@@ -21,12 +21,6 @@
     }
   },
   "include": ["src"],
-  "exclude": [
-    "src/pages/Watchlist.tsx",
-    "src/pages/LiquidityDashboard.tsx",
-    "src/components/WatchlistManager.tsx",
-    "src/components/AssetWatchlistButton.tsx",
-    "src/components/WatchlistSidebar.tsx"
-  ],
+  "exclude": ["node_modules", "dist", "src/**/*.test.ts", "src/**/*.test.tsx", "src/**/__tests__"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

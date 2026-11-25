@@ -1,8 +1,10 @@
 import { randomUUID } from "crypto";
 import type { FastifyRequest } from "fastify";
-import Redis from "ioredis";
 import { config } from "../../config/index.js";
 import { logger } from "../../utils/logger.js";
+import { redactionService } from "../../privacy/redaction.service.js";
+import { redactionDecisionService } from "../../privacy/redactionDecision.service.js";
+import { factory, redisSubscriber } from "../../utils/redis.js";
 import {
   type ClientState,
   type ChannelName,
@@ -58,11 +60,11 @@ export class WebSocketServer implements IBroadcaster {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
   /**
-   * Dedicated Redis client in subscribe mode.
+   * Shared Redis subscriber from the factory.
    * A Redis client in subscribe mode cannot issue regular commands, so we keep
-   * a separate instance here and use the shared `redis` util for publishing.
+   * a separate subscriber client here and use the standard `redis` for publishing.
    */
-  private readonly subscriber: Redis;
+  private readonly subscriber: typeof redisSubscriber;
 
   private readonly counters = {
     totalConnections: 0,
@@ -74,12 +76,7 @@ export class WebSocketServer implements IBroadcaster {
   constructor() {
     this.channelManager = new ChannelManager(this);
 
-    this.subscriber = new Redis({
-      host: config.REDIS_HOST,
-      port: config.REDIS_PORT,
-      password: config.REDIS_PASSWORD || undefined,
-      lazyConnect: true,
-    });
+    this.subscriber = redisSubscriber;
 
     this.subscriber.on("error", (err) => {
       logger.error({ err }, "WS Redis subscriber error");
@@ -124,9 +121,7 @@ export class WebSocketServer implements IBroadcaster {
     channel: ChannelName,
     payload: string
   ): Promise<void> {
-    // Import lazily to avoid module-load ordering issues.
-    const { redis } = await import("../../utils/redis.js");
-    await redis.publish(REDIS_WS_CHANNELS[channel], payload);
+    await factory.getClient().publish(REDIS_WS_CHANNELS[channel], payload);
   }
 
   // ─── Connection handling ────────────────────────────────────────────────────
@@ -146,6 +141,7 @@ export class WebSocketServer implements IBroadcaster {
     // Allow authentication at connection time via ?token= query param so
     // clients can subscribe to private channels immediately after connecting.
     const token = query.token;
+    const tenantId = query.tenant_id as string | undefined;
     const isAuthenticated = token ? this.validateToken(token) : false;
 
     const state: ClientState = {
@@ -158,6 +154,8 @@ export class WebSocketServer implements IBroadcaster {
       messageCount: 0,
       windowStart: Date.now(),
       ip,
+      pendingPing: false,
+      tenantId: isAuthenticated ? tenantId : undefined,
     };
 
     this.clients.set(clientId, state);
@@ -170,7 +168,7 @@ export class WebSocketServer implements IBroadcaster {
 
     // Send the welcome message so the client knows its assigned ID and the
     // available channels before it starts subscribing.
-    this.sendToClient(state, {
+    this.sendToClientState(state, {
       type: "welcome",
       clientId,
       channels: ALL_CHANNELS,
@@ -182,6 +180,7 @@ export class WebSocketServer implements IBroadcaster {
     // Update lastSeen on protocol-level pong (heartbeat response).
     socket.on("pong", () => {
       state.lastSeen = new Date();
+      state.pendingPing = false;
     });
 
     socket.on("close", () => this.removeClient(state));
@@ -206,7 +205,7 @@ export class WebSocketServer implements IBroadcaster {
     }
 
     if (state.messageCount >= config.RATE_LIMIT_MAX) {
-      this.sendToClient(state, {
+      this.sendToClientState(state, {
         type: "error",
         message: "Rate limit exceeded. Reduce your message frequency.",
         code: WsErrorCode.RATE_LIMITED,
@@ -222,7 +221,7 @@ export class WebSocketServer implements IBroadcaster {
     try {
       message = JSON.parse(data.toString()) as InboundMessage;
     } catch {
-      this.sendToClient(state, {
+      this.sendToClientState(state, {
         type: "error",
         message: "Payload must be valid JSON.",
         code: WsErrorCode.INVALID_JSON,
@@ -249,7 +248,7 @@ export class WebSocketServer implements IBroadcaster {
         break;
       default: {
         const unknown = (message as { type: string }).type;
-        this.sendToClient(state, {
+        this.sendToClientState(state, {
           type: "error",
           message: `Unknown message type: "${unknown}"`,
           code: WsErrorCode.INVALID_MESSAGE,
@@ -277,10 +276,10 @@ export class WebSocketServer implements IBroadcaster {
   // ─── Outbound delivery ──────────────────────────────────────────────────────
 
   /**
-   * Serialise and send a typed message to a single client.
+   * Serialise and send a typed message to a single client by ClientState.
    * No-ops silently when the socket is no longer open.
    */
-  sendToClient(state: ClientState, message: OutboundMessage): void {
+  sendToClientState(state: ClientState, message: OutboundMessage): void {
     if (state.socket.readyState !== WS_OPEN) return;
 
     try {
@@ -289,6 +288,16 @@ export class WebSocketServer implements IBroadcaster {
     } catch (err) {
       logger.warn({ err, clientId: state.id }, "Failed to send WS message");
     }
+  }
+
+  /**
+   * Send a data message to a single client identified by their UUID.
+   * Implements {@link IBroadcaster}. No-ops when the client is not found.
+   */
+  sendToClient(clientId: string, message: OutboundDataMessage): void {
+    const state = this.clients.get(clientId);
+    if (!state) return;
+    this.sendToClientState(state, message);
   }
 
   /**
@@ -320,7 +329,13 @@ export class WebSocketServer implements IBroadcaster {
     channel: ChannelName,
     message: OutboundDataMessage
   ): Promise<void> {
-    const payload = JSON.stringify(message);
+    // Redact operational fields (addresses, evidence, endpoint details) before
+    // the message is serialized to local clients and published to Redis, so no
+    // cross-instance sink exposes the sensitive material.
+    const result = redactionService.redact(message, { sink: "websocket" });
+    void redactionDecisionService.record(result.decision, { resourceType: "websocket", resourceId: channel });
+
+    const payload = JSON.stringify(result.output);
     this.broadcastLocal(channel, payload);
 
     await this.publishToRedis(channel, payload).catch((err) => {
@@ -363,9 +378,24 @@ export class WebSocketServer implements IBroadcaster {
 
   private startHeartbeat(): void {
     this.heartbeatTimer = setInterval(() => {
-      const cutoffMs = Date.now() - (HEARTBEAT_INTERVAL_MS + HEARTBEAT_TIMEOUT_MS);
+      const now = Date.now();
 
       for (const state of this.clients.values()) {
+        // A client that was pinged last sweep and never replied with a pong
+        // has silently disappeared – terminate immediately.
+        if (state.pendingPing) {
+          logger.warn(
+            { clientId: state.id },
+            "WebSocket client missed pong – terminating connection"
+          );
+          state.socket.terminate();
+          this.removeClient(state);
+          continue;
+        }
+
+        // If the client has not been seen for longer than the combined
+        // interval + timeout window, it is also considered dead.
+        const cutoffMs = now - (HEARTBEAT_INTERVAL_MS + HEARTBEAT_TIMEOUT_MS);
         if (state.lastSeen.getTime() < cutoffMs) {
           logger.warn(
             { clientId: state.id },
@@ -373,7 +403,12 @@ export class WebSocketServer implements IBroadcaster {
           );
           state.socket.terminate();
           this.removeClient(state);
-        } else if (state.socket.readyState === WS_OPEN) {
+          continue;
+        }
+
+        // Send a ping; the pong handler will clear `pendingPing`.
+        if (state.socket.readyState === WS_OPEN) {
+          state.pendingPing = true;
           state.socket.ping();
         }
       }

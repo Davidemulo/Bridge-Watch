@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { useTransactions } from "../hooks/useTransactions";
 import { exportTransactionsCsv } from "../services/api";
 import TransactionFiltersComponent from "./TransactionFilters";
@@ -7,12 +8,15 @@ import TransactionRow, {
 } from "./TransactionRow";
 import TransactionDetail from "./TransactionDetail";
 import { SkeletonTable } from "./Skeleton";
+import EmptyState from "./EmptyState";
 import type { BridgeTransaction } from "../types";
 
 type TransactionHistoryProps = {
   refreshInterval?: number | false;
   refreshOnWindowFocus?: boolean;
 };
+
+const ESTIMATED_ROW_HEIGHT = 64;
 
 export default function TransactionHistory({
   refreshInterval,
@@ -24,8 +28,10 @@ export default function TransactionHistory({
     error,
     filters,
     page,
+    pageSize,
     totalPages,
     setPage,
+    updatePageSize,
     updateFilters,
     resetFilters,
   } = useTransactions({
@@ -34,9 +40,20 @@ export default function TransactionHistory({
   });
 
   const [selectedTx, setSelectedTx] = useState<BridgeTransaction | null>(null);
+  const tableContainerRef = useRef<HTMLDivElement | null>(null);
 
   const transactions = data?.transactions ?? [];
   const total = data?.total ?? 0;
+
+  const rowVirtualizer = useVirtualizer({
+    count: transactions.length,
+    getScrollElement: () => tableContainerRef.current,
+    estimateSize: () => ESTIMATED_ROW_HEIGHT,
+    overscan: 10,
+  });
+
+  const virtualItems = rowVirtualizer.getVirtualItems();
+  const totalSize = rowVirtualizer.getTotalSize();
 
   function handleExport() {
     const url = exportTransactionsCsv(filters);
@@ -59,11 +76,27 @@ export default function TransactionHistory({
           <p className="text-sm text-stellar-text-secondary">
             {total === 0
               ? "No transactions found"
-              : `Showing ${(page - 1) * 10 + 1}–${Math.min(
-                  page * 10,
+              : `Showing ${(page - 1) * pageSize + 1}–${Math.min(
+                  page * pageSize,
                   total
                 )} of ${total.toLocaleString()} transactions`}
           </p>
+          <div className="flex items-center gap-2">
+            <label htmlFor="pageSize" className="text-sm text-stellar-text-secondary">
+              Items per page:
+            </label>
+            <select
+              id="pageSize"
+              value={pageSize}
+              onChange={(e) => updatePageSize(parseInt(e.target.value))}
+              className="rounded-md border border-stellar-border bg-stellar-dark px-3 py-2 text-sm text-white hover:bg-stellar-border transition-colors"
+            >
+              <option value="15">15</option>
+              <option value="25">25</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+            </select>
+          </div>
         </div>
       )}
 
@@ -108,38 +141,74 @@ export default function TransactionHistory({
                 </th>
               </tr>
             </thead>
-            <tbody>
-              {isLoading ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-6">
-                    <SkeletonTable rows={5} columns={6} ariaLabel="Loading transaction table" />
-                  </td>
-                </tr>
-              ) : (
-                transactions.map((tx) => (
-                  <TransactionRow
-                    key={tx.id}
-                    transaction={tx}
-                    onSelect={setSelectedTx}
-                  />
-                ))
-              )}
-            </tbody>
+            <div
+              ref={tableContainerRef}
+              className="max-h-[520px] overflow-auto"
+              role="region"
+              aria-label="Transaction table content"
+            >
+              <table className="w-full text-sm">
+                <tbody className="text-stellar-text-primary">
+                  {isLoading ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-6">
+                        <SkeletonTable rows={5} columns={6} ariaLabel="Loading transaction table" />
+                      </td>
+                    </tr>
+                  ) : transactions.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-6 text-center text-stellar-text-secondary">
+                        No transactions match your filters.
+                      </td>
+                    </tr>
+                  ) : (
+                    <>
+                      {virtualItems.length > 0 && virtualItems[0].start > 0 ? (
+                        <tr>
+                          <td style={{ height: virtualItems[0].start }} colSpan={6} />
+                        </tr>
+                      ) : null}
+
+                      {virtualItems.map((virtualItem) => {
+                        const tx = transactions[virtualItem.index];
+                        if (!tx) return null;
+                        return (
+                          <TransactionRow
+                            key={tx.id}
+                            transaction={tx}
+                            onSelect={setSelectedTx}
+                          />
+                        );
+                      })}
+
+                      {virtualItems.length > 0 &&
+                      totalSize - virtualItems[virtualItems.length - 1].end > 0 ? (
+                        <tr>
+                          <td
+                            style={{
+                              height:
+                                totalSize -
+                                virtualItems[virtualItems.length - 1].end,
+                            }}
+                            colSpan={6}
+                          />
+                        </tr>
+                      ) : null}
+                    </>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </table>
 
           {!isLoading && transactions.length === 0 && (
-            <div className="p-8 text-center">
-              <p className="text-stellar-text-secondary">
-                No transactions match your filters.
-              </p>
-              <button
-                type="button"
-                onClick={resetFilters}
-                className="mt-3 text-sm text-stellar-blue hover:underline"
-              >
-                Clear all filters
-              </button>
-            </div>
+            <EmptyState
+              compact
+              title="No transactions found"
+              description="Adjust your filters to see more transactions."
+              actionLabel="Clear all filters"
+              onAction={resetFilters}
+            />
           )}
         </div>
       )}
@@ -170,17 +239,14 @@ export default function TransactionHistory({
               ))}
 
           {!isLoading && transactions.length === 0 && (
-            <div className="bg-stellar-card border border-stellar-border rounded-lg p-8 text-center">
-              <p className="text-stellar-text-secondary">
-                No transactions match your filters.
-              </p>
-              <button
-                type="button"
-                onClick={resetFilters}
-                className="mt-3 text-sm text-stellar-blue hover:underline"
-              >
-                Clear all filters
-              </button>
+            <div className="bg-stellar-card border border-stellar-border rounded-lg">
+              <EmptyState
+                compact
+                title="No transactions found"
+                description="Adjust your filters to see more transactions."
+                actionLabel="Clear all filters"
+                onAction={resetFilters}
+              />
             </div>
           )}
         </div>

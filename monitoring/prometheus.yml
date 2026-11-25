@@ -6,7 +6,9 @@ global:
     env: production
 
 rule_files:
+  - /etc/prometheus/prometheus-alerts.yml
   - /etc/prometheus/alerts.yml
+  - /etc/prometheus/bridge-health-alerts.yml
 
 alerting:
   alertmanagers:

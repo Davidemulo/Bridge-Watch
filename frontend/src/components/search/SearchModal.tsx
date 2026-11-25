@@ -12,6 +12,7 @@ import {
   RecentSearches,
   EmptyState,
 } from "./SearchResults";
+import { useFocusTrap } from "../../hooks/useFocusTrap";
 
 interface SearchModalProps {
   isOpen: boolean;
@@ -26,6 +27,7 @@ export default function SearchModal({ isOpen, onClose }: SearchModalProps) {
     query,
     setQuery,
     results,
+    assetFacets,
     isLoading,
     recentSearches,
     addRecentSearch,
@@ -42,6 +44,12 @@ export default function SearchModal({ isOpen, onClose }: SearchModalProps) {
   const [activeIndex, setActiveIndex] = useState(-1);
   const [renameTarget, setRenameTarget] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
+
+  const modalRef = useFocusTrap({
+    isActive: isOpen,
+    onEscape: onClose,
+    returnFocusOnDeactivate: true,
+  });
 
   // Flat ordered list of items visible right now (used for keyboard nav)
   const flatItems = useMemo<SearchResult[]>(() => {
@@ -138,6 +146,7 @@ export default function SearchModal({ isOpen, onClose }: SearchModalProps) {
 
       {/* Modal panel */}
       <div
+        ref={modalRef as React.RefObject<HTMLDivElement>}
         className="relative w-full max-w-xl bg-stellar-card border border-stellar-border rounded-xl shadow-2xl overflow-hidden"
         onKeyDown={handleKeyDown}
       >
@@ -249,6 +258,7 @@ export default function SearchModal({ isOpen, onClose }: SearchModalProps) {
               onSelect={handleSelect}
               onHover={setActiveIndex}
               flatItems={flatItems}
+              assetFacets={assetFacets}
             />
           )}
 
@@ -347,20 +357,34 @@ export default function SearchModal({ isOpen, onClose }: SearchModalProps) {
         </div>
 
         {/* Footer hint */}
-        <div className="px-4 py-2 border-t border-stellar-border flex items-center gap-4 text-xs text-stellar-text-secondary">
-          <span className="flex items-center gap-1">
-            <kbd className="px-1.5 py-0.5 rounded bg-stellar-border font-mono">↑</kbd>
-            <kbd className="px-1.5 py-0.5 rounded bg-stellar-border font-mono">↓</kbd>
-            navigate
-          </span>
-          <span className="flex items-center gap-1">
-            <kbd className="px-1.5 py-0.5 rounded bg-stellar-border font-mono">↵</kbd>
-            select
-          </span>
-          <span className="flex items-center gap-1">
-            <kbd className="px-1.5 py-0.5 rounded bg-stellar-border font-mono">ESC</kbd>
-            close
-          </span>
+        <div className="px-4 py-2 border-t border-stellar-border flex items-center justify-between gap-4 text-xs text-stellar-text-secondary">
+          <div className="flex items-center gap-4">
+            <span className="flex items-center gap-1">
+              <kbd className="px-1.5 py-0.5 rounded bg-stellar-border font-mono">↑</kbd>
+              <kbd className="px-1.5 py-0.5 rounded bg-stellar-border font-mono">↓</kbd>
+              navigate
+            </span>
+            <span className="flex items-center gap-1">
+              <kbd className="px-1.5 py-0.5 rounded bg-stellar-border font-mono">↵</kbd>
+              select
+            </span>
+            <span className="flex items-center gap-1">
+              <kbd className="px-1.5 py-0.5 rounded bg-stellar-border font-mono">ESC</kbd>
+              close
+            </span>
+          </div>
+          {debouncedQuery.length >= 2 && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                navigate(`/search?q=${encodeURIComponent(debouncedQuery)}`);
+              }}
+              className="text-stellar-blue hover:text-stellar-blue/80 transition-colors font-medium"
+            >
+              View all results →
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -1,10 +1,102 @@
 import crypto from "crypto";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
+import { EventEmitter } from "events";
 import { getDatabase } from "../database/connection.js";
 import { logger } from "../utils/logger.js";
 import { Queue, Job, ConnectionOptions } from "bullmq";
 import { config } from "../config/index.js";
+import { WebhookBatchBufferService } from "./webhookBatchBuffer.service.js";
+import type { BatchBufferStatus } from "./webhookBatchBuffer.service.js";
+import { redactionService } from "../privacy/redaction.service.js";
+import { redactionDecisionService } from "../privacy/redactionDecision.service.js";
+import { retryPolicyService } from "./retryPolicy.service.js";
 
 const fetch = globalThis.fetch;
+
+type AddressLookup = (
+  hostname: string
+) => Promise<Array<{ address: string; family: number }>>;
+
+const defaultAddressLookup: AddressLookup = (hostname) =>
+  lookup(hostname, { all: true, verbatim: true });
+
+function isBlockedAddress(address: string): boolean {
+  const normalized = address.toLowerCase().split("%")[0];
+  if (isIP(normalized) === 4) {
+    const [a, b] = normalized.split(".").map(Number);
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
+    );
+  }
+
+  if (isIP(normalized) === 6) {
+    return (
+      normalized === "::" ||
+      normalized === "::1" ||
+      normalized.startsWith("fc") ||
+      normalized.startsWith("fd") ||
+      normalized.startsWith("fe8") ||
+      normalized.startsWith("fe9") ||
+      normalized.startsWith("fea") ||
+      normalized.startsWith("feb") ||
+      normalized.startsWith("::ffff:")
+    );
+  }
+
+  return true;
+}
+
+/** Resolve and reject webhook destinations that could reach non-public networks. */
+export async function validateWebhookUrl(
+  rawUrl: string,
+  options: { nodeEnv?: string; lookupAddresses?: AddressLookup } = {}
+): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Webhook URL must be a valid absolute URL");
+  }
+
+  const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
+  const allowedProtocols = nodeEnv === "production" ? ["https:"] : ["https:", "http:"];
+  if (!allowedProtocols.includes(parsed.protocol)) {
+    throw new Error(
+      nodeEnv === "production"
+        ? "Webhook URL must use HTTPS in production"
+        : "Webhook URL must use HTTP or HTTPS"
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Webhook URL must not include credentials");
+  }
+
+  const hostname = parsed.hostname
+    .toLowerCase()
+    .replace(/\.$/, "")
+    .replace(/^\[|\]$/g, "");
+  if (hostname === "localhost" || hostname.endsWith(".localhost")) {
+    throw new Error("Webhook URL must resolve to a public address");
+  }
+
+  const literalFamily = isIP(hostname);
+  const addresses = literalFamily
+    ? [{ address: hostname, family: literalFamily }]
+    : await (options.lookupAddresses ?? defaultAddressLookup)(hostname);
+  if (addresses.length === 0 || addresses.some(({ address }) => isBlockedAddress(address))) {
+    throw new Error("Webhook URL must resolve only to public addresses");
+  }
+
+  return parsed;
+}
 
 // =============================================================================
 // TYPES & INTERFACES
@@ -22,7 +114,9 @@ export type WebhookEventType =
   | "price.deviation_detected"
   | "liquidity.threshold_breached";
 
-export type WebhookDeliveryStatus = "pending" | "success" | "failed" | "retrying";
+export type WebhookDeliveryStatus = "pending" | "buffered" | "success" | "failed" | "retrying";
+
+export type WebhookCircuitBreakerStatus = "closed" | "open" | "half_open";
 
 export interface WebhookEndpoint {
   id: string;
@@ -38,6 +132,13 @@ export interface WebhookEndpoint {
   filterEventTypes: WebhookEventType[];
   isBatchDeliveryEnabled: boolean;
   batchWindowMs: number;
+  retryBackoffMultiplier: number;
+  retryMaxDelayMs: number;
+  retryJitterRatio: number;
+  consecutiveFailures: number;
+  circuitBreakerStatus: WebhookCircuitBreakerStatus;
+  circuitBreakerTrippedAt: Date | null;
+  circuitBreakerResetAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -96,26 +197,60 @@ const WEBHOOK_CONNECTION: ConnectionOptions = {
   password: config.REDIS_PASSWORD,
 };
 
-// Retry configuration: exponential backoff starting at 1s, max 1 hour
-const RETRY_DELAYS = [1000, 5000, 15000, 60000, 300000, 900000, 3600000];
+// Retry configuration: per-endpoint exponential backoff with jitter.
+// BullMQ schedules redelivery with a builtin exponential backoff from a 1s
+// base delay; the persisted next_retry_at is computed from each endpoint's
+// retry policy (multiplier, max delay, jitter) via retryPolicyService.
+const WEBHOOK_RETRY_BASE_DELAY_MS = 1000;
 const MAX_RETRY_ATTEMPTS = 7;
+
+// Circuit breaker: trip after this many consecutive failures per endpoint
+const CONSECUTIVE_FAILURE_THRESHOLD = 10;
+
+// Signature/auth failure alerting: after this many consecutive 401/403 or
+// HMAC-SHA256 verification failures, notify the owner (secret may be out of
+// sync) and temporarily pause delivery to avoid unnecessary outbound load.
+export const SIGNATURE_FAILURE_THRESHOLD = 5;
 
 // =============================================================================
 // WEBHOOK SERVICE CLASS
 // =============================================================================
 
-export class WebhookService {
+export class WebhookService extends EventEmitter {
   private static instance: WebhookService;
   private deliveryQueue: Queue;
   private rateLimitMap: Map<string, RateLimitEntry> = new Map();
+  /** Consecutive signature/auth (401/403, HMAC mismatch) failures per endpoint. */
+  private signatureFailureMap: Map<string, number> = new Map();
+  public readonly batchBuffer: WebhookBatchBufferService;
 
   private constructor() {
+    super();
+    this.batchBuffer = new WebhookBatchBufferService(async (params) => {
+      try {
+        await this.queueBatchDelivery({
+          webhookEndpointId: params.endpointId,
+          eventType: params.eventType,
+          events: params.events as Array<Record<string, any>>,
+        });
+        await this.resolveBufferedDeliveries(params.deliveryIds, "success");
+      } catch (err) {
+        await this.resolveBufferedDeliveries(
+          params.deliveryIds,
+          "failed",
+          err instanceof Error ? err.message : String(err),
+        );
+        throw err;
+      }
+    });
+
     this.deliveryQueue = new Queue(WEBHOOK_QUEUE_NAME, {
       connection: WEBHOOK_CONNECTION,
       defaultJobOptions: {
         attempts: MAX_RETRY_ATTEMPTS,
         backoff: {
-          type: "custom",
+          type: "exponential",
+          delay: WEBHOOK_RETRY_BASE_DELAY_MS,
         },
         removeOnComplete: 100, // Keep last 100 completed jobs
         removeOnFail: 1000, // Keep last 1000 failed jobs for debugging
@@ -232,6 +367,34 @@ export class WebhookService {
     );
   }
 
+  /**
+   * Verify an inbound webhook signature and, on failure, record it against
+   * the endpoint so repeated mismatches trigger owner alerting + auto-pause.
+   */
+  public async verifySignatureForEndpoint(
+    webhookEndpointId: string,
+    payload: string,
+    signature: string,
+    timestamp: string,
+    secret: string,
+    toleranceMs: number = 300000,
+  ): Promise<boolean> {
+    let ok = false;
+    try {
+      ok = this.verifySignature(payload, signature, timestamp, secret, toleranceMs);
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      await this.recordSignatureFailure(
+        webhookEndpointId,
+        null,
+        "HMAC-SHA256 signature verification failed",
+      );
+    }
+    return ok;
+  }
+
   // ---------------------------------------------------------------------------
   // SECRET ROTATION
   // ---------------------------------------------------------------------------
@@ -284,6 +447,427 @@ export class WebhookService {
   }
 
   // ---------------------------------------------------------------------------
+  // CIRCUIT BREAKER
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Record a successful delivery. Resets the consecutive failure counter.
+   */
+  public async recordSuccess(webhookEndpointId: string): Promise<void> {
+    // A successful delivery clears any tracked signature/auth failures too.
+    this.signatureFailureMap.delete(webhookEndpointId);
+    const db = getDatabase();
+    const endpoint = await this.getEndpoint(webhookEndpointId);
+    if (!endpoint) return;
+
+    if (endpoint.consecutiveFailures === 0 && endpoint.circuitBreakerStatus === "closed") {
+      return; // Nothing to reset
+    }
+
+    const updateData: Record<string, any> = {
+      consecutive_failures: 0,
+      updated_at: new Date(),
+    };
+
+    // If we were in half_open state and now succeed, fully close the breaker
+    if (endpoint.circuitBreakerStatus === "half_open") {
+      updateData.circuit_breaker_status = "closed";
+      updateData.circuit_breaker_reset_at = new Date();
+
+      logger.info(
+        { webhookEndpointId },
+        "Webhook circuit breaker recovered (half_open → closed)"
+      );
+    }
+
+    await db("webhook_endpoints").where("id", webhookEndpointId).update(updateData);
+  }
+
+  /**
+   * Record a failed delivery. Increments the consecutive failure counter
+   * and trips the circuit breaker when the threshold is reached.
+   */
+  public async recordFailure(webhookEndpointId: string): Promise<void> {
+    const db = getDatabase();
+    const endpoint = await this.getEndpoint(webhookEndpointId);
+    if (!endpoint) return;
+
+    // If the breaker is already open, don't count further
+    if (endpoint.circuitBreakerStatus === "open") {
+      return;
+    }
+
+    const newCount = endpoint.consecutiveFailures + 1;
+
+    if (newCount >= CONSECUTIVE_FAILURE_THRESHOLD) {
+      await this.tripCircuitBreaker(webhookEndpointId, newCount);
+    } else {
+      await db("webhook_endpoints")
+        .where("id", webhookEndpointId)
+        .update({
+          consecutive_failures: newCount,
+          updated_at: new Date(),
+        });
+
+      logger.debug(
+        { webhookEndpointId, consecutiveFailures: newCount, threshold: CONSECUTIVE_FAILURE_THRESHOLD },
+        "Webhook consecutive failure recorded"
+      );
+
+      if (newCount >= 3) {
+        const currentEndpoint = await this.getEndpoint(webhookEndpointId);
+        await this.sendWebhookFailureNotification(currentEndpoint, newCount);
+      }
+    }
+  }
+
+  /**
+   * Trip the circuit breaker: mark the endpoint as open, deactivate it,
+   * and broadcast a WebSocket system event.
+   */
+  private async tripCircuitBreaker(
+    webhookEndpointId: string,
+    failureCount: number,
+  ): Promise<void> {
+    const db = getDatabase();
+
+    await db("webhook_endpoints")
+      .where("id", webhookEndpointId)
+      .update({
+        consecutive_failures: failureCount,
+        circuit_breaker_status: "open",
+        circuit_breaker_tripped_at: new Date(),
+        is_active: false,
+        updated_at: new Date(),
+      });
+
+    const endpoint = await this.getEndpoint(webhookEndpointId);
+
+    logger.warn(
+      { webhookEndpointId, consecutiveFailures: failureCount },
+      "Webhook circuit breaker tripped — endpoint suspended"
+    );
+
+    // Broadcast system event via WebSocket (events channel)
+    this.emit("webhook:circuit_breaker:tripped", {
+      webhookEndpointId,
+      endpointName: endpoint?.name ?? "unknown",
+      endpointUrl: endpoint?.url ?? "unknown",
+      ownerAddress: endpoint?.ownerAddress ?? "unknown",
+      consecutiveFailures: failureCount,
+      threshold: CONSECUTIVE_FAILURE_THRESHOLD,
+      trippedAt: new Date().toISOString(),
+    });
+
+    await this.sendWebhookFailureNotification(endpoint, failureCount);
+  }
+
+  // ---------------------------------------------------------------------------
+  // SIGNATURE / AUTH FAILURE ALERTING
+  // ---------------------------------------------------------------------------
+
+  /** Current consecutive signature/auth failure count for an endpoint. */
+  public getSignatureFailureCount(webhookEndpointId: string): number {
+    return this.signatureFailureMap.get(webhookEndpointId) ?? 0;
+  }
+
+  /**
+   * Record an HMAC-SHA256 signature verification failure or an upstream
+   * 401/403 response. After `SIGNATURE_FAILURE_THRESHOLD` consecutive
+   * auth failures the webhook owner is notified (their secret key may be out
+   * of sync) and delivery is temporarily paused to prevent unnecessary
+   * outbound load. A successful delivery clears the counter via
+   * `recordSuccess`.
+   */
+  public async recordSignatureFailure(
+    webhookEndpointId: string,
+    statusCode?: number | null,
+    detail?: string,
+  ): Promise<number> {
+    const nextCount = (this.signatureFailureMap.get(webhookEndpointId) ?? 0) + 1;
+    this.signatureFailureMap.set(webhookEndpointId, nextCount);
+
+    logger.warn(
+      { webhookEndpointId, consecutiveAuthFailures: nextCount, statusCode, detail },
+      "Webhook signature/authentication failure recorded",
+    );
+
+    // Also fold into the generic consecutive-failure counter so persistent
+    // auth failures still trip the standard circuit breaker.
+    try {
+      await this.recordFailure(webhookEndpointId);
+    } catch (err) {
+      logger.error(
+        { err, webhookEndpointId },
+        "Failed to record generic failure for signature/auth failure",
+      );
+    }
+
+    if (nextCount >= SIGNATURE_FAILURE_THRESHOLD) {
+      const endpoint = await this.getEndpoint(webhookEndpointId);
+      await this.sendSignatureFailureNotification(endpoint, nextCount, statusCode, detail);
+      await this.pauseDeliveryForAuthFailure(webhookEndpointId, nextCount, statusCode);
+    }
+
+    return nextCount;
+  }
+
+  /**
+   * Temporarily pause delivery after repeated auth failures. The endpoint is
+   * deactivated (but the circuit breaker stays `closed` so an operator or a
+   * secret rotation + manual re-activation can resume it) and an event is
+   * emitted for bridge-operator dashboards.
+   */
+  private async pauseDeliveryForAuthFailure(
+    webhookEndpointId: string,
+    failureCount: number,
+    statusCode?: number | null,
+  ): Promise<void> {
+    try {
+      const db = getDatabase();
+      await db("webhook_endpoints").where("id", webhookEndpointId).update({
+        is_active: false,
+        updated_at: new Date(),
+      });
+    } catch (err) {
+      logger.error(
+        { err, webhookEndpointId },
+        "Failed to pause webhook delivery after auth failures",
+      );
+      return;
+    }
+
+    const endpoint = await this.getEndpoint(webhookEndpointId).catch(() => null);
+    logger.warn(
+      { webhookEndpointId, consecutiveAuthFailures: failureCount, statusCode },
+      "Webhook delivery temporarily paused after repeated signature/auth failures",
+    );
+    this.emit("webhook:auth:paused", {
+      webhookEndpointId,
+      endpointName: endpoint?.name ?? "unknown",
+      endpointUrl: endpoint?.url ?? "unknown",
+      ownerAddress: endpoint?.ownerAddress ?? "unknown",
+      consecutiveAuthFailures: failureCount,
+      statusCode: statusCode ?? null,
+      pausedAt: new Date().toISOString(),
+    });
+  }
+
+  /**
+   * Notify the webhook owner that their endpoint repeatedly fails signature
+   * verification — most commonly an out-of-sync secret key.
+   */
+  private async sendSignatureFailureNotification(
+    endpoint: WebhookEndpoint | null | undefined,
+    failureCount: number,
+    statusCode?: number | null,
+    detail?: string,
+  ): Promise<void> {
+    if (!endpoint) return;
+    try {
+      const { emailNotificationService } = await import("./email.service.js");
+      const db = getDatabase();
+      let recipientEmail: string | null = null;
+      if (endpoint.ownerAddress.includes("@")) {
+        recipientEmail = endpoint.ownerAddress;
+      } else {
+        try {
+          const user = await db("users")
+            .where({ stellar_address: endpoint.ownerAddress })
+            .orWhere({ address: endpoint.ownerAddress })
+            .first();
+          recipientEmail = user?.email ?? null;
+        } catch {
+          recipientEmail = null;
+        }
+      }
+      if (!recipientEmail) {
+        logger.warn(
+          { webhookEndpointId: endpoint.id },
+          "No recipient email found for webhook signature-failure notification",
+        );
+        return;
+      }
+      await emailNotificationService.sendAlertEmail(
+        { email: recipientEmail },
+        {
+          alertType: "webhook.signature_verification_failed",
+          severity: "high",
+          assetCode: "WEBHOOK",
+          message:
+            `Webhook endpoint ${endpoint.url} failed signature/authentication verification ` +
+            `${failureCount} times consecutively${statusCode ? ` (last HTTP ${statusCode})` : ""}. ` +
+            `Your secret key may be out of sync — please rotate/verify your webhook secret. ` +
+            `Delivery has been temporarily paused to prevent unnecessary outbound load.`,
+          triggeredAt: new Date().toISOString(),
+          metadata: {
+            endpointUrl: endpoint.url,
+            endpointName: endpoint.name,
+            statusCode: statusCode ?? null,
+            failureCount,
+            detail: detail ?? null,
+            isActive: false,
+          },
+        }
+      );
+      logger.info(
+        { webhookEndpointId: endpoint.id, recipientEmail, failureCount },
+        "Webhook signature-failure notification email sent to owner",
+      );
+    } catch (error) {
+      logger.error(
+        { error, webhookEndpointId: endpoint?.id },
+        "Failed to send webhook signature-failure notification email",
+      );
+    }
+  }
+
+  private async sendWebhookFailureNotification(
+    endpoint: WebhookEndpoint | null | undefined,
+    failureCount: number,
+    statusCode?: number | null
+  ): Promise<void> {
+    if (!endpoint) return;
+    try {
+      const { emailNotificationService } = await import("./email.service.js");
+      const db = getDatabase();
+      let recipientEmail: string | null = null;
+      if (endpoint.ownerAddress.includes("@")) {
+        recipientEmail = endpoint.ownerAddress;
+      } else {
+        try {
+          const user = await db("users")
+            .where({ stellar_address: endpoint.ownerAddress })
+            .orWhere({ address: endpoint.ownerAddress })
+            .first();
+          recipientEmail = user?.email ?? null;
+        } catch {
+          recipientEmail = null;
+        }
+        if (!recipientEmail) {
+          try {
+            const operator = await db("bridge_operators")
+              .where({ bridge_id: endpoint.id })
+              .first();
+            recipientEmail = (operator as any)?.contact_email ?? null;
+          } catch {
+            recipientEmail = null;
+          }
+        }
+      }
+      if (!recipientEmail) {
+        logger.warn(
+          { webhookEndpointId: endpoint.id },
+          "No recipient email found for webhook failure notification"
+        );
+        return;
+      }
+      let failureLogsSummary = "";
+      try {
+        const logs = await db("webhook_delivery_logs")
+          .where("webhook_endpoint_id", endpoint.id)
+          .orderBy("created_at", "desc")
+          .limit(5);
+        failureLogsSummary = logs
+          .map(
+            (l: any) =>
+              `Attempt ${l.attempt_number}: ${l.error_message || `HTTP ${l.response_status ?? "unknown"}`} at ${l.created_at}`
+          )
+          .join("\n");
+        if (!failureLogsSummary) failureLogsSummary = "No recent delivery logs available.";
+      } catch {
+        failureLogsSummary = "Unable to retrieve failure logs.";
+      }
+      await emailNotificationService.sendAlertEmail(
+        { email: recipientEmail },
+        {
+          alertType: "webhook.endpoint_failed",
+          severity: "high",
+          assetCode: "WEBHOOK",
+          message: `Webhook endpoint ${endpoint.url} has been deactivated after ${failureCount} consecutive failures.`,
+          triggeredAt: new Date().toISOString(),
+          metadata: {
+            endpointUrl: endpoint.url,
+            endpointName: endpoint.name,
+            statusCode: statusCode ?? null,
+            failureCount,
+            failureLogsSummary,
+            isActive: false,
+          },
+        }
+      );
+      logger.info(
+        { webhookEndpointId: endpoint.id, recipientEmail },
+        "Webhook failure notification email sent"
+      );
+    } catch (error) {
+      logger.error(
+        { error, webhookEndpointId: endpoint?.id },
+        "Failed to send webhook failure notification email"
+      );
+    }
+  }
+
+  /**
+   * Manually reset the circuit breaker from the settings UI.
+   * Re-activates the endpoint and clears the failure counter.
+   */
+  public async resetCircuitBreaker(webhookEndpointId: string): Promise<WebhookEndpoint | null> {
+    const db = getDatabase();
+    const endpoint = await this.getEndpoint(webhookEndpointId);
+    if (!endpoint) return null;
+
+    if (endpoint.circuitBreakerStatus === "closed" && endpoint.consecutiveFailures === 0) {
+      return endpoint; // Already closed, no-op
+    }
+
+    await db("webhook_endpoints")
+      .where("id", webhookEndpointId)
+      .update({
+        consecutive_failures: 0,
+        circuit_breaker_status: "closed",
+        circuit_breaker_reset_at: new Date(),
+        is_active: true,
+        updated_at: new Date(),
+      });
+
+    logger.info(
+      { webhookEndpointId },
+      "Webhook circuit breaker manually reset"
+    );
+
+    // Broadcast system event
+    this.emit("webhook:circuit_breaker:reset", {
+      webhookEndpointId,
+      endpointName: endpoint.name,
+      endpointUrl: endpoint.url,
+      ownerAddress: endpoint.ownerAddress,
+      resetAt: new Date().toISOString(),
+    });
+
+    return this.getEndpoint(webhookEndpointId);
+  }
+
+  /**
+   * Get the current circuit breaker state for an endpoint.
+   */
+  public getCircuitBreakerState(endpoint: WebhookEndpoint): {
+    status: WebhookCircuitBreakerStatus;
+    consecutiveFailures: number;
+    threshold: number;
+    trippedAt: Date | null;
+    resetAt: Date | null;
+  } {
+    return {
+      status: endpoint.circuitBreakerStatus,
+      consecutiveFailures: endpoint.consecutiveFailures,
+      threshold: CONSECUTIVE_FAILURE_THRESHOLD,
+      trippedAt: endpoint.circuitBreakerTrippedAt,
+      resetAt: endpoint.circuitBreakerResetAt,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
   // ENDPOINT MANAGEMENT
   // ---------------------------------------------------------------------------
 
@@ -297,9 +881,13 @@ export class WebhookService {
     eventTypes?: WebhookEventType[];
     isBatchDeliveryEnabled?: boolean;
     batchWindowMs?: number;
+    retryBackoffMultiplier?: number;
+    retryMaxDelayMs?: number;
+    retryJitterRatio?: number;
   }): Promise<WebhookEndpoint> {
     const db = getDatabase();
     const secret = this.generateSecret();
+    await validateWebhookUrl(params.url);
 
     const [endpoint] = await db("webhook_endpoints")
       .insert({
@@ -315,6 +903,9 @@ export class WebhookService {
         filter_event_types: JSON.stringify(params.eventTypes || []),
         is_batch_delivery_enabled: params.isBatchDeliveryEnabled || false,
         batch_window_ms: params.batchWindowMs || 5000,
+        retry_backoff_multiplier: params.retryBackoffMultiplier ?? 2,
+        retry_max_delay_ms: params.retryMaxDelayMs ?? 3600000,
+        retry_jitter_ratio: params.retryJitterRatio ?? 0.2,
         created_at: new Date(),
         updated_at: new Date(),
       })
@@ -337,12 +928,18 @@ export class WebhookService {
       filterEventTypes: WebhookEventType[];
       isBatchDeliveryEnabled: boolean;
       batchWindowMs: number;
+      retryBackoffMultiplier: number;
+      retryMaxDelayMs: number;
+      retryJitterRatio: number;
     }>
   ): Promise<WebhookEndpoint | null> {
     const db = getDatabase();
     const updateData: Record<string, any> = { updated_at: new Date() };
 
-    if (updates.url !== undefined) updateData.url = updates.url;
+    if (updates.url !== undefined) {
+      await validateWebhookUrl(updates.url);
+      updateData.url = updates.url;
+    }
     if (updates.name !== undefined) updateData.name = updates.name;
     if (updates.description !== undefined) updateData.description = updates.description;
     if (updates.isActive !== undefined) updateData.is_active = updates.isActive;
@@ -351,6 +948,9 @@ export class WebhookService {
     if (updates.filterEventTypes !== undefined) updateData.filter_event_types = JSON.stringify(updates.filterEventTypes);
     if (updates.isBatchDeliveryEnabled !== undefined) updateData.is_batch_delivery_enabled = updates.isBatchDeliveryEnabled;
     if (updates.batchWindowMs !== undefined) updateData.batch_window_ms = updates.batchWindowMs;
+    if (updates.retryBackoffMultiplier !== undefined) updateData.retry_backoff_multiplier = updates.retryBackoffMultiplier;
+    if (updates.retryMaxDelayMs !== undefined) updateData.retry_max_delay_ms = updates.retryMaxDelayMs;
+    if (updates.retryJitterRatio !== undefined) updateData.retry_jitter_ratio = updates.retryJitterRatio;
 
     const [endpoint] = await db("webhook_endpoints")
       .where("id", webhookEndpointId)
@@ -424,7 +1024,8 @@ export class WebhookService {
   }): Promise<WebhookDelivery> {
     const db = getDatabase();
 
-    // Check rate limit
+    const payload = this.redactWebhookPayload(params.payload);
+
     const endpoint = await this.getEndpoint(params.webhookEndpointId);
     if (!endpoint) {
       throw new Error(`Webhook endpoint not found: ${params.webhookEndpointId}`);
@@ -434,13 +1035,43 @@ export class WebhookService {
       throw new Error(`Rate limit exceeded for webhook endpoint: ${params.webhookEndpointId}`);
     }
 
-    // Create delivery record
+    // Route through batch buffer when enabled — the buffer auto-flushes after batchWindowMs
+    if (endpoint.isBatchDeliveryEnabled) {
+      const [delivery] = await db("webhook_deliveries")
+        .insert({
+          id: crypto.randomUUID(),
+          webhook_endpoint_id: params.webhookEndpointId,
+          event_type: params.eventType,
+          payload: JSON.stringify(payload),
+          status: "buffered",
+          attempts: 0,
+          created_at: new Date(),
+        })
+        .returning("*");
+
+      this.batchBuffer.buffer({
+        endpointId: params.webhookEndpointId,
+        deliveryId: delivery.id,
+        eventType: params.eventType,
+        payload,
+        windowMs: endpoint.batchWindowMs,
+      });
+
+      logger.info(
+        { deliveryId: delivery.id, webhookEndpointId: params.webhookEndpointId, eventType: params.eventType, windowMs: endpoint.batchWindowMs },
+        "Event buffered for batch delivery",
+      );
+
+      return this.mapToDelivery(delivery);
+    }
+
+    // Standard immediate delivery
     const [delivery] = await db("webhook_deliveries")
       .insert({
         id: crypto.randomUUID(),
         webhook_endpoint_id: params.webhookEndpointId,
         event_type: params.eventType,
-        payload: JSON.stringify(params.payload),
+        payload: JSON.stringify(payload),
         status: "pending",
         attempts: 0,
         created_at: new Date(),
@@ -451,24 +1082,51 @@ export class WebhookService {
       deliveryId: delivery.id,
       webhookEndpointId: params.webhookEndpointId,
       eventType: params.eventType,
-      payload: params.payload,
+      payload,
       attemptNumber: 0,
     };
 
-    // Add to queue with optional delay for scheduled delivery
     if (params.scheduledAt && params.scheduledAt > Date.now()) {
-      const delay = params.scheduledAt - Date.now();
-      await this.deliveryQueue.add("webhook-delivery", jobData, { delay });
+      await this.deliveryQueue.add("webhook-delivery", jobData, { delay: params.scheduledAt - Date.now() });
     } else {
       await this.deliveryQueue.add("webhook-delivery", jobData);
     }
 
     logger.info(
       { deliveryId: delivery.id, webhookEndpointId: params.webhookEndpointId, eventType: params.eventType },
-      "Webhook delivery queued"
+      "Webhook delivery queued",
     );
 
     return this.mapToDelivery(delivery);
+  }
+
+  /** Manually flush the batch buffer for a specific endpoint before the window expires. */
+  public async flushBatchBuffer(webhookEndpointId: string): Promise<{ flushed: number }> {
+    return this.batchBuffer.flush(webhookEndpointId);
+  }
+
+  private async resolveBufferedDeliveries(
+    deliveryIds: string[],
+    status: "success" | "failed",
+    errorMessage?: string,
+  ): Promise<void> {
+    if (deliveryIds.length === 0) return;
+    const db = getDatabase();
+    await db("webhook_deliveries")
+      .whereIn("id", deliveryIds)
+      .update({
+        status,
+        last_attempt_at: new Date(),
+        ...(errorMessage ? { error_message: errorMessage } : {}),
+      });
+  }
+
+  /** Return live status of batch buffer windows. */
+  public getBatchBufferStatus(webhookEndpointId?: string): BatchBufferStatus | BatchBufferStatus[] | null {
+    if (webhookEndpointId) {
+      return this.batchBuffer.getStatus(webhookEndpointId);
+    }
+    return this.batchBuffer.listAll();
   }
 
   public async queueBatchDelivery(params: {
@@ -487,11 +1145,13 @@ export class WebhookService {
       throw new Error("Batch delivery is not enabled for this endpoint");
     }
 
+    const events = params.events.map((event) => this.redactWebhookPayload(event));
+
     const batchPayload = {
       batch: true,
       eventType: params.eventType,
-      count: params.events.length,
-      events: params.events,
+      count: events.length,
+      events,
       timestamp: new Date().toISOString(),
     };
 
@@ -524,12 +1184,31 @@ export class WebhookService {
     return [this.mapToDelivery(delivery)];
   }
 
+  /**
+   * Redact a webhook payload through the webhook sink policy and record the
+   * resulting decision. Runs before persistence and queueing so every stored
+   * and transmitted copy (deliveries, job data, logs, outbox) is scrubbed.
+   */
+  private redactWebhookPayload(payload: Record<string, any>): Record<string, any> {
+    const result = redactionService.redact(payload, { sink: "webhook" });
+    void redactionDecisionService.record(result.decision);
+    return result.output as Record<string, any>;
+  }
+
   public async processDelivery(job: Job): Promise<{ status: number; body: string }> {
     const { deliveryId, webhookEndpointId, eventType, payload } = job.data;
 
     const endpoint = await this.getEndpoint(webhookEndpointId);
     if (!endpoint || !endpoint.isActive) {
       throw new Error(`Webhook endpoint is not active: ${webhookEndpointId}`);
+    }
+
+    // Refuse delivery if circuit breaker is tripped
+    if (endpoint.circuitBreakerStatus === "open") {
+      throw new Error(
+        `Webhook endpoint circuit breaker is open: ${webhookEndpointId}. ` +
+        `Reset the circuit breaker in endpoint settings to resume deliveries.`
+      );
     }
 
     const payloadString = JSON.stringify(payload);
@@ -545,10 +1224,12 @@ export class WebhookService {
     const startTime = Date.now();
 
     try {
+      await validateWebhookUrl(endpoint.url);
       const response = await fetch(endpoint.url, {
         method: "POST",
         headers,
         body: payloadString,
+        redirect: "manual",
         signal: AbortSignal.timeout(30000), // 30s timeout
       });
 
@@ -569,6 +1250,16 @@ export class WebhookService {
       });
 
       if (!response.ok) {
+        // 401/403 almost always means the subscriber cannot verify our
+        // HMAC-SHA256 signature (out-of-sync secret) or rejects our auth.
+        // Track consecutive auth failures for owner alerting + auto-pause.
+        if (response.status === 401 || response.status === 403) {
+          await this.recordSignatureFailure(
+            webhookEndpointId,
+            response.status,
+            `HTTP ${response.status}: ${responseBody.substring(0, 500)}`,
+          );
+        }
         throw new Error(`HTTP ${response.status}: ${responseBody.substring(0, 500)}`);
       }
 
@@ -621,7 +1312,7 @@ export class WebhookService {
     if (status === "retrying") {
       updateData.attempts = db.raw("attempts + 1");
       updateData.last_attempt_at = new Date();
-      updateData.next_retry_at = new Date(Date.now() + RETRY_DELAYS[Math.min(0, 0)]);
+      updateData.next_retry_at = await this.computeNextRetryAt(deliveryId);
       updateData.error_message = errorMessage;
     }
 
@@ -630,6 +1321,39 @@ export class WebhookService {
     }
 
     await db("webhook_deliveries").where("id", deliveryId).update(updateData);
+  }
+
+  /**
+   * Compute the next retry time for a delivery using the endpoint's retry
+   * policy (exponential backoff with multiplier, max delay cap, and jitter).
+   * Falls back to a static 1-minute delay if the delivery or endpoint cannot
+   * be read, so retry state is always persisted.
+   */
+  private async computeNextRetryAt(deliveryId: string): Promise<Date> {
+    const FALLBACK_DELAY_MS = 60000;
+    try {
+      const db = getDatabase();
+      const delivery = await db("webhook_deliveries").where("id", deliveryId).first();
+      if (!delivery) {
+        return new Date(Date.now() + FALLBACK_DELAY_MS);
+      }
+      const endpoint = await this.getEndpoint(delivery.webhook_endpoint_id);
+      const delayMs = retryPolicyService.getDelayMs((delivery.attempts ?? 0) + 1, {
+        operation: "webhook:delivery",
+        maxRetries: MAX_RETRY_ATTEMPTS,
+        baseDelayMs: WEBHOOK_RETRY_BASE_DELAY_MS,
+        backoffMultiplier: endpoint?.retryBackoffMultiplier ?? 2,
+        maxDelayMs: endpoint?.retryMaxDelayMs ?? 3600000,
+        jitterRatio: endpoint?.retryJitterRatio ?? 0.2,
+      });
+      return new Date(Date.now() + delayMs);
+    } catch (error) {
+      logger.warn(
+        { deliveryId, error: error instanceof Error ? error.message : String(error) },
+        "Failed to compute webhook retry delay, using fallback"
+      );
+      return new Date(Date.now() + FALLBACK_DELAY_MS);
+    }
   }
 
   private async updateDeliveryStatusFromResponse(
@@ -694,8 +1418,7 @@ export class WebhookService {
     errorMessage?: string;
   }): Promise<void> {
     const db = getDatabase();
-
-    await db("webhook_delivery_logs").insert({
+    const payload = {
       id: crypto.randomUUID(),
       webhook_endpoint_id: params.webhookEndpointId,
       webhook_delivery_id: params.webhookDeliveryId,
@@ -708,7 +1431,46 @@ export class WebhookService {
       attempt_number: params.attemptNumber,
       error_message: params.errorMessage || null,
       created_at: new Date(),
-    });
+    };
+
+    try {
+      await db("webhook_delivery_logs")
+        .insert(payload)
+        .onConflict(["webhook_delivery_id", "attempt_number"])
+        .merge({
+          request_headers: payload.request_headers,
+          request_body: payload.request_body,
+          response_status: payload.response_status,
+          response_body: payload.response_body,
+          duration_ms: payload.duration_ms,
+          error_message: payload.error_message,
+          created_at: payload.created_at,
+        });
+    } catch (error: any) {
+      const isUniqueViolation =
+        error?.code === "23505" || /duplicate|unique/i.test(error?.message ?? "");
+      if (isUniqueViolation) {
+        logger.warn(
+          { webhookDeliveryId: params.webhookDeliveryId, attemptNumber: params.attemptNumber },
+          "Delivery log unique collision, resolving via upsert"
+        );
+        await db("webhook_delivery_logs")
+          .where({
+            webhook_delivery_id: params.webhookDeliveryId,
+            attempt_number: params.attemptNumber,
+          })
+          .update({
+            request_headers: payload.request_headers,
+            request_body: payload.request_body,
+            response_status: payload.response_status,
+            response_body: payload.response_body,
+            duration_ms: payload.duration_ms,
+            error_message: payload.error_message,
+          });
+        return;
+      }
+      throw error;
+    }
   }
 
   public async getDeliveryLogs(
@@ -722,6 +1484,31 @@ export class WebhookService {
       .limit(limit);
 
     return logs.map(this.mapToDeliveryLog);
+  }
+
+  /**
+   * Retry timeline for a delivery: current status plus every attempt ordered
+   * by attempt number, with the scheduled next retry when one is pending.
+   */
+  public async getDeliveryTimeline(deliveryId: string): Promise<{
+    delivery: WebhookDelivery;
+    attempts: WebhookDeliveryLog[];
+    nextRetryAt: Date | null;
+  } | null> {
+    const delivery = await this.getDelivery(deliveryId);
+    if (!delivery) {
+      return null;
+    }
+    const db = getDatabase();
+    const logs = await db("webhook_delivery_logs")
+      .where("webhook_delivery_id", deliveryId)
+      .orderBy("attempt_number", "asc")
+      .orderBy("created_at", "asc");
+    return {
+      delivery,
+      attempts: logs.map(this.mapToDeliveryLog),
+      nextRetryAt: delivery.status === "retrying" ? delivery.nextRetryAt : null,
+    };
   }
 
   public async getWebhookHistory(
@@ -773,10 +1560,12 @@ export class WebhookService {
     const startTime = Date.now();
 
     try {
+      await validateWebhookUrl(endpoint.url);
       const response = await fetch(endpoint.url, {
         method: "POST",
         headers,
         body: payloadString,
+        redirect: "manual",
         signal: AbortSignal.timeout(30000),
       });
 
@@ -817,6 +1606,13 @@ export class WebhookService {
       filterEventTypes: typeof row.filter_event_types === "string" ? JSON.parse(row.filter_event_types) : row.filter_event_types || [],
       isBatchDeliveryEnabled: row.is_batch_delivery_enabled,
       batchWindowMs: row.batch_window_ms,
+      retryBackoffMultiplier: row.retry_backoff_multiplier ?? 2,
+      retryMaxDelayMs: row.retry_max_delay_ms ?? 3600000,
+      retryJitterRatio: row.retry_jitter_ratio ?? 0.2,
+      consecutiveFailures: row.consecutive_failures ?? 0,
+      circuitBreakerStatus: row.circuit_breaker_status ?? "closed",
+      circuitBreakerTrippedAt: row.circuit_breaker_tripped_at ?? null,
+      circuitBreakerResetAt: row.circuit_breaker_reset_at ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };

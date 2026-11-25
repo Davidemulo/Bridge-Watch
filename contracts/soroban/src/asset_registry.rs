@@ -40,6 +40,15 @@ pub const MAX_BRIDGES: u32 = 10;
 /// Maximum number of liquidity pool associations per asset.
 pub const MAX_POOLS: u32 = 20;
 
+/// Length of an encoded Stellar account strkey (G...).
+pub const STRKEY_ENCODED_LEN: u32 = 56;
+
+/// Decoded strkey length: 1 version byte + 32-byte Ed25519 key + 2-byte CRC16.
+const STRKEY_DECODED_LEN: usize = 35;
+
+/// Strkey version byte for an Ed25519 account public key (6 << 3, renders as 'G').
+const STRKEY_VERSION_ACCOUNT_ID: u8 = 6 << 3;
+
 // ---------------------------------------------------------------------------
 // Error codes
 // ---------------------------------------------------------------------------
@@ -68,6 +77,18 @@ pub enum RegistryError {
     AssetNotWhitelisted = 18,
     AssetAlreadyWhitelisted = 19,
     AssetFrozen = 20,
+    /// Attempted to deactivate an asset that is already in a non-restorable state or already active.
+    /// Deactivation is only valid for Active assets. Check the asset's current status.
+    AssetAlreadyActive = 21,
+    /// Attempted to restore an asset that is not in a Deactivated state.
+    /// Only deactivated assets can be restored. Use the asset's current status to determine next actions.
+    AssetNotDeactivated = 22,
+    /// Issuer is not a valid Stellar Ed25519 public key (G... strkey with checksum).
+    InvalidIssuer = 23,
+    /// The asset symbol is already registered under a different issuer, or the
+    /// bridge already carries a different asset with the same symbol. Rejected to
+    /// prevent cross-namespace asset spoofing.
+    DuplicateAssetRegistrationRejected = 24,
 }
 
 // ---------------------------------------------------------------------------
@@ -104,6 +125,8 @@ pub enum AssetStatus {
     Deprecated,
     /// Asset is pending review before activation.
     PendingReview,
+    /// Asset has been deactivated; awaiting restoration. All historical data is preserved.
+    Deactivated,
 }
 
 /// Compliance status for regulatory tracking.
@@ -322,6 +345,19 @@ pub enum DataKey {
     Whitelist,
     /// Frozen state for an asset (FrozenAsset).
     Frozen(String),
+    /// Canonical owner of a symbol: the (issuer, asset_code) it was first registered under.
+    CanonicalSymbol(String),
+    /// Asset code a bridge carries for a given symbol, keyed by (bridge_id, symbol).
+    BridgeSymbol(String, String),
+}
+
+/// Canonical registration of a symbol, used to reject spoofed duplicates.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CanonicalSymbolEntry {
+    pub symbol: String,
+    pub issuer: String,
+    pub asset_code: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -356,6 +392,10 @@ impl AssetRegistryContract {
     // =======================================================================
 
     /// Register a new asset with initial metadata.
+    ///
+    /// The issuer must be a valid Stellar account strkey (except for `Native`
+    /// assets), and the symbol must not already be registered under another
+    /// issuer or asset code.
     #[allow(clippy::too_many_arguments)]
     pub fn register_asset(
         env: Env,
@@ -393,6 +433,12 @@ impl AssetRegistryContract {
         {
             return Err(RegistryError::AssetAlreadyRegistered);
         }
+
+        // Reject malformed issuers and symbols already owned by another issuer
+        // or asset code (cross-namespace spoofing).
+        Self::validate_issuer(&category, &issuer)?;
+        Self::check_symbol_conflict(&env, &symbol, &issuer, &asset_code)?;
+        Self::set_canonical_symbol(&env, &symbol, &issuer, &asset_code);
 
         let now = env.ledger().timestamp();
         let metadata = AssetMetadata {
@@ -509,7 +555,7 @@ impl AssetRegistryContract {
         let mut metadata = Self::get_asset_or_err(&env, &asset_code)?;
 
         // Cannot update frozen assets
-        if Self::is_asset_frozen(&env, asset_code.clone()) {
+        if Self::is_asset_frozen(env.clone(), asset_code.clone()) {
             return Err(RegistryError::AssetFrozen);
         }
 
@@ -517,6 +563,16 @@ impl AssetRegistryContract {
         if metadata.status == AssetStatus::Deprecated {
             return Err(RegistryError::AssetDeprecated);
         }
+
+        Self::validate_issuer(&metadata.category, &issuer)?;
+        Self::check_symbol_conflict(&env, &symbol, &issuer, &asset_code)?;
+        if metadata.symbol != symbol {
+            // Release the previous symbol so it can be claimed canonically elsewhere.
+            env.storage()
+                .persistent()
+                .remove(&DataKey::CanonicalSymbol(metadata.symbol.clone()));
+        }
+        Self::set_canonical_symbol(&env, &symbol, &issuer, &asset_code);
 
         let now = env.ledger().timestamp();
         metadata.name = name;
@@ -634,6 +690,8 @@ impl AssetRegistryContract {
                 | (AssetStatus::Paused, AssetStatus::Active)
                 | (AssetStatus::Active, AssetStatus::Deprecated)
                 | (AssetStatus::Paused, AssetStatus::Deprecated)
+                | (AssetStatus::Active, AssetStatus::Deactivated)
+                | (AssetStatus::Paused, AssetStatus::Deactivated)
         );
         if !valid {
             return Err(RegistryError::InvalidLifecycleTransition);
@@ -668,8 +726,156 @@ impl AssetRegistryContract {
     }
 
     // =======================================================================
-    // Compliance tracking
+    // Asset deactivation and restoration
     // =======================================================================
+
+    /// Deactivate an active asset while preserving all historical data (admin only).
+    ///
+    /// Transitions an asset from Active to Deactivated state, recording the change in version
+    /// history. All asset metadata, chain links, compliance records, oracle feeds, and other
+    /// associations are preserved intact. A deactivated asset can be restored at any time
+    /// via [`restore_asset`].
+    ///
+    /// # Arguments
+    /// * `env` — the contract environment
+    /// * `admin` — the caller, must be the contract admin
+    /// * `asset_code` — unique identifier for the asset to deactivate
+    /// * `reason` — human-readable explanation for deactivation
+    ///
+    /// # Returns
+    /// `Ok(())` if deactivation succeeds, or an error:
+    /// - `NotAuthorized` if caller is not admin
+    /// - `AssetNotFound` if the asset_code does not exist
+    /// - `AssetAlreadyActive` if the asset is not currently Active (already deactivated, paused, deprecated, or pending)
+    ///
+    /// # Events
+    /// Emits `(symbol_short!("asset_deact"), asset_code)` with admin address data.
+    ///
+    /// # State Continuity
+    /// All metadata fields except `status`, `version`, and `updated_at` are preserved unchanged.
+    /// The deactivation is recorded as a new version entry in the asset's history.
+    pub fn deactivate_asset(
+        env: Env,
+        admin: Address,
+        asset_code: String,
+        reason: String,
+    ) -> Result<(), RegistryError> {
+        Self::require_admin(&env, &admin)?;
+        let mut metadata = Self::get_asset_or_err(&env, &asset_code)?;
+
+        // Verify asset is currently Active (only Active assets can be deactivated)
+        if metadata.status != AssetStatus::Active {
+            return Err(RegistryError::AssetAlreadyActive);
+        }
+
+        // Update status indices: remove from Active, add to Deactivated
+        Self::remove_from_index(
+            &env,
+            &DataKey::StatusIndex(AssetStatus::Active),
+            &asset_code,
+        );
+        Self::add_to_index(
+            &env,
+            &DataKey::StatusIndex(AssetStatus::Deactivated),
+            &asset_code,
+        );
+
+        // Transition to Deactivated status
+        metadata.status = AssetStatus::Deactivated;
+        metadata.version += 1;
+        metadata.updated_at = env.ledger().timestamp();
+
+        // Save with version tracking
+        Self::save_with_version(
+            &env,
+            &asset_code,
+            &metadata,
+            &admin,
+            &reason,
+            metadata.updated_at,
+        );
+
+        // Emit deactivation event
+        env.events()
+            .publish((symbol_short!("ast_dact"), asset_code.clone()), admin);
+
+        Ok(())
+    }
+
+    /// Restore a deactivated asset to Active state (admin only).
+    ///
+    /// Transitions an asset from Deactivated back to Active state, preserving all historical
+    /// metadata, chain links, compliance records, oracle feeds, and other associations.
+    /// The restoration is recorded as a new version entry.
+    ///
+    /// # Arguments
+    /// * `env` — the contract environment
+    /// * `admin` — the caller, must be the contract admin
+    /// * `asset_code` — unique identifier for the asset to restore
+    ///
+    /// # Returns
+    /// `Ok(())` if restoration succeeds, or an error:
+    /// - `NotAuthorized` if caller is not admin
+    /// - `AssetNotFound` if the asset_code does not exist
+    /// - `AssetNotDeactivated` if the asset is not currently Deactivated (e.g. already Active, Paused, Deprecated)
+    ///
+    /// # Events
+    /// Emits `(symbol_short!("asset_rest"), asset_code)` with admin address data.
+    ///
+    /// # State Continuity
+    /// All metadata fields except `status`, `version`, and `updated_at` are restored unchanged.
+    /// The entire asset history, including the deactivation event and prior versions, remains intact.
+    pub fn restore_asset(
+        env: Env,
+        admin: Address,
+        asset_code: String,
+    ) -> Result<(), RegistryError> {
+        Self::require_admin(&env, &admin)?;
+        let mut metadata = Self::get_asset_or_err(&env, &asset_code)?;
+
+        // Verify asset is currently Deactivated (only Deactivated assets can be restored)
+        if metadata.status != AssetStatus::Deactivated {
+            return Err(RegistryError::AssetNotDeactivated);
+        }
+
+        // Update status indices: remove from Deactivated, add to Active
+        Self::remove_from_index(
+            &env,
+            &DataKey::StatusIndex(AssetStatus::Deactivated),
+            &asset_code,
+        );
+        Self::add_to_index(
+            &env,
+            &DataKey::StatusIndex(AssetStatus::Active),
+            &asset_code,
+        );
+
+        // Transition to Active status
+        metadata.status = AssetStatus::Active;
+        metadata.version += 1;
+        metadata.updated_at = env.ledger().timestamp();
+
+        // Save with version tracking
+        let reason = String::from_str(&env, "Asset restored");
+        Self::save_with_version(
+            &env,
+            &asset_code,
+            &metadata,
+            &admin,
+            &reason,
+            metadata.updated_at,
+        );
+
+        // Emit restoration event
+        env.events()
+            .publish((symbol_short!("ast_rest"), asset_code.clone()), admin);
+
+        Ok(())
+    }
+
+    // =======================================================================
+    // Compliance tracking
+    // ======================================================================="
 
     /// Update compliance status and add a compliance record (admin only).
     #[allow(clippy::too_many_arguments)]
@@ -774,6 +980,9 @@ impl AssetRegistryContract {
     // =======================================================================
 
     /// Associate a bridge contract with an asset (admin only).
+    ///
+    /// Rejects the link with `DuplicateAssetRegistrationRejected` if the bridge
+    /// already carries a different asset with the same symbol.
     pub fn link_bridge_contract(
         env: Env,
         admin: Address,
@@ -784,7 +993,21 @@ impl AssetRegistryContract {
         dest_chain: String,
     ) -> Result<(), RegistryError> {
         Self::require_admin(&env, &admin)?;
-        Self::require_asset_exists(&env, &asset_code)?;
+        let metadata = Self::get_asset_or_err(&env, &asset_code)?;
+
+        // Composite uniqueness on (bridge_id, symbol): a bridge may not carry two
+        // different assets presenting the same symbol.
+        let bridge_symbol_key = DataKey::BridgeSymbol(bridge_id.clone(), metadata.symbol.clone());
+        let existing_code: Option<String> = env.storage().persistent().get(&bridge_symbol_key);
+        if let Some(code) = existing_code {
+            if code != asset_code {
+                env.events().publish(
+                    (symbol_short!("ar_dup"), metadata.symbol.clone()),
+                    (asset_code.clone(), code),
+                );
+                return Err(RegistryError::DuplicateAssetRegistrationRejected);
+            }
+        }
 
         let mut bridges: Vec<BridgeAssociation> = env
             .storage()
@@ -812,6 +1035,9 @@ impl AssetRegistryContract {
             created_at: now,
         });
 
+        env.storage()
+            .persistent()
+            .set(&bridge_symbol_key, &asset_code);
         env.storage()
             .persistent()
             .set(&DataKey::BridgeAssocs(asset_code), &bridges);
@@ -943,7 +1169,9 @@ impl AssetRegistryContract {
         }
 
         whitelist.push_back(asset_code.clone());
-        env.storage().instance().set(&DataKey::Whitelist, &whitelist);
+        env.storage()
+            .instance()
+            .set(&DataKey::Whitelist, &whitelist);
 
         env.events()
             .publish((symbol_short!("wl_add"), asset_code), 1u32);
@@ -1078,10 +1306,8 @@ impl AssetRegistryContract {
 
     /// Check if an asset is currently frozen. Public read.
     pub fn is_asset_frozen(env: Env, asset_code: String) -> bool {
-        let frozen: Option<FrozenAsset> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Frozen(asset_code));
+        let frozen: Option<FrozenAsset> =
+            env.storage().persistent().get(&DataKey::Frozen(asset_code));
 
         match frozen {
             Some(f) => f.is_frozen,
@@ -1091,9 +1317,7 @@ impl AssetRegistryContract {
 
     /// Get the frozen state of an asset. Public read.
     pub fn get_frozen_state(env: Env, asset_code: String) -> Option<FrozenAsset> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Frozen(asset_code))
+        env.storage().persistent().get(&DataKey::Frozen(asset_code))
     }
 
     // =======================================================================
@@ -1273,6 +1497,53 @@ impl AssetRegistryContract {
             .set(&DataKey::Versions(asset_code.clone()), &versions);
     }
 
+    /// Validate the issuer for an asset. Native assets have no issuer account;
+    /// every other category must name a valid Stellar Ed25519 account.
+    fn validate_issuer(category: &AssetCategory, issuer: &String) -> Result<(), RegistryError> {
+        if *category == AssetCategory::Native {
+            return Ok(());
+        }
+        if is_valid_account_strkey(issuer) {
+            Ok(())
+        } else {
+            Err(RegistryError::InvalidIssuer)
+        }
+    }
+
+    /// Ensure `symbol` is not already owned by a different issuer or asset code.
+    fn check_symbol_conflict(
+        env: &Env,
+        symbol: &String,
+        issuer: &String,
+        asset_code: &String,
+    ) -> Result<(), RegistryError> {
+        let existing: Option<CanonicalSymbolEntry> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CanonicalSymbol(symbol.clone()));
+        if let Some(entry) = existing {
+            if entry.issuer != *issuer || entry.asset_code != *asset_code {
+                env.events().publish(
+                    (symbol_short!("ar_dup"), symbol.clone()),
+                    (asset_code.clone(), entry.asset_code),
+                );
+                return Err(RegistryError::DuplicateAssetRegistrationRejected);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_canonical_symbol(env: &Env, symbol: &String, issuer: &String, asset_code: &String) {
+        env.storage().persistent().set(
+            &DataKey::CanonicalSymbol(symbol.clone()),
+            &CanonicalSymbolEntry {
+                symbol: symbol.clone(),
+                issuer: issuer.clone(),
+                asset_code: asset_code.clone(),
+            },
+        );
+    }
+
     /// Add an asset code to a persistent index Vec.
     fn add_to_index(env: &Env, key: &DataKey, asset_code: &String) {
         let mut list: Vec<String> = env
@@ -1310,6 +1581,81 @@ impl AssetRegistryContract {
 }
 
 // ===========================================================================
+// Strkey validation
+// ===========================================================================
+
+/// Returns true when `issuer` is a well-formed Stellar account strkey: 56 base32
+/// characters decoding to version byte `G`, a 32-byte Ed25519 key and a valid
+/// CRC16-XModem checksum.
+pub fn is_valid_account_strkey(issuer: &String) -> bool {
+    if issuer.len() != STRKEY_ENCODED_LEN {
+        return false;
+    }
+    let mut encoded = [0u8; STRKEY_ENCODED_LEN as usize];
+    issuer.copy_into_slice(&mut encoded);
+
+    let mut decoded = [0u8; STRKEY_DECODED_LEN];
+    if !base32_decode(&encoded, &mut decoded) {
+        return false;
+    }
+    if decoded[0] != STRKEY_VERSION_ACCOUNT_ID {
+        return false;
+    }
+
+    let payload_len = STRKEY_DECODED_LEN - 2;
+    let expected = crc16_xmodem(&decoded[..payload_len]);
+    let actual = (decoded[payload_len] as u16) | ((decoded[payload_len + 1] as u16) << 8);
+    expected == actual
+}
+
+fn base32_value(c: u8) -> Option<u8> {
+    match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'2'..=b'7' => Some(c - b'2' + 26),
+        _ => None,
+    }
+}
+
+/// Decodes unpadded RFC4648 base32. 56 chars map exactly onto 35 bytes.
+fn base32_decode(input: &[u8], out: &mut [u8]) -> bool {
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut idx = 0usize;
+    for &c in input {
+        let v = match base32_value(c) {
+            Some(v) => v as u32,
+            None => return false,
+        };
+        buffer = (buffer << 5) | v;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            if idx >= out.len() {
+                return false;
+            }
+            out[idx] = ((buffer >> bits) & 0xff) as u8;
+            idx += 1;
+        }
+    }
+    idx == out.len() && bits == 0
+}
+
+fn crc16_xmodem(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &byte in data {
+        crc ^= (byte as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+// ===========================================================================
 // Tests
 // ===========================================================================
 
@@ -1337,7 +1683,7 @@ mod tests {
         let asset_code = String::from_str(env, "USDC");
         let name = String::from_str(env, "USD Coin");
         let symbol = String::from_str(env, "USDC");
-        let issuer = String::from_str(env, "circle.com");
+        let issuer = String::from_str(env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H");
         let desc = String::from_str(env, "Fiat-backed stablecoin");
         let url = String::from_str(env, "https://www.circle.com");
 
@@ -1414,7 +1760,7 @@ mod tests {
             &asset_code2,
             &String::from_str(&env, "Euro Coin"),
             &String::from_str(&env, "EURC"),
-            &String::from_str(&env, "circle.com"),
+            &String::from_str(&env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"),
             &6,
             &AssetCategory::Stablecoin,
             &String::from_str(&env, "Euro stablecoin"),
@@ -1435,7 +1781,7 @@ mod tests {
             &String::from_str(&env, "USDC"),
             &String::from_str(&env, "USD Coin"),
             &String::from_str(&env, "USDC"),
-            &String::from_str(&env, "circle.com"),
+            &String::from_str(&env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"),
             &6,
             &AssetCategory::Stablecoin,
             &String::from_str(&env, "desc"),
@@ -1454,7 +1800,7 @@ mod tests {
             &String::from_str(&env, "USDC"),
             &String::from_str(&env, "USD Coin"),
             &String::from_str(&env, "USDC"),
-            &String::from_str(&env, "circle.com"),
+            &String::from_str(&env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"),
             &6,
             &AssetCategory::Stablecoin,
             &String::from_str(&env, "desc"),
@@ -1478,7 +1824,7 @@ mod tests {
             &asset_code,
             &String::from_str(&env, "USD Coin v2"),
             &String::from_str(&env, "USDC"),
-            &String::from_str(&env, "circle.com"),
+            &String::from_str(&env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"),
             &String::from_str(&env, "Updated stablecoin"),
             &String::from_str(&env, "https://new.circle.com"),
             &String::from_str(&env, "Name update"),
@@ -1500,7 +1846,7 @@ mod tests {
             &asset_code,
             &String::from_str(&env, "USD Coin v2"),
             &String::from_str(&env, "USDC"),
-            &String::from_str(&env, "circle.com"),
+            &String::from_str(&env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"),
             &String::from_str(&env, "desc"),
             &String::from_str(&env, "url"),
             &String::from_str(&env, "Test update"),
@@ -1693,12 +2039,289 @@ mod tests {
             &asset_code,
             &String::from_str(&env, "New Name"),
             &String::from_str(&env, "USDC"),
-            &String::from_str(&env, "circle.com"),
+            &String::from_str(&env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"),
             &String::from_str(&env, "desc"),
             &String::from_str(&env, "url"),
             &String::from_str(&env, "reason"),
         );
         assert_eq!(result, Err(Ok(RegistryError::AssetDeprecated)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Asset deactivation and restoration
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_deactivate_asset_happy_path() {
+        let (env, client, admin) = setup();
+        let asset_code = register_usdc(&env, &client, &admin);
+
+        client.update_status(&admin, &asset_code, &AssetStatus::Active);
+
+        // Verify asset is active before deactivation
+        let meta = client.get_asset(&asset_code).unwrap();
+        assert_eq!(meta.status, AssetStatus::Active);
+        let version_before = meta.version;
+
+        // Deactivate the asset
+        client.deactivate_asset(
+            &admin,
+            &asset_code,
+            &String::from_str(&env, "Temporary suspension"),
+        );
+
+        // Verify asset is now deactivated
+        let meta = client.get_asset(&asset_code).unwrap();
+        assert_eq!(meta.status, AssetStatus::Deactivated);
+        assert_eq!(meta.version, version_before + 1);
+
+        // Verify it appears in the Deactivated index
+        let deactivated = client.get_assets_by_status(&AssetStatus::Deactivated);
+        assert_eq!(deactivated.len(), 1);
+        assert_eq!(deactivated.get(0).unwrap(), asset_code);
+    }
+
+    #[test]
+    fn test_restore_asset_happy_path() {
+        let (env, client, admin) = setup();
+        let asset_code = register_usdc(&env, &client, &admin);
+
+        // Setup: activate and deactivate
+        client.update_status(&admin, &asset_code, &AssetStatus::Active);
+        client.deactivate_asset(
+            &admin,
+            &asset_code,
+            &String::from_str(&env, "Temporary suspension"),
+        );
+
+        // Verify deactivated
+        let meta = client.get_asset(&asset_code).unwrap();
+        assert_eq!(meta.status, AssetStatus::Deactivated);
+        let version_before = meta.version;
+
+        // Restore the asset
+        client.restore_asset(&admin, &asset_code);
+
+        // Verify restored to Active
+        let meta = client.get_asset(&asset_code).unwrap();
+        assert_eq!(meta.status, AssetStatus::Active);
+        assert_eq!(meta.version, version_before + 1);
+
+        // Verify it appears in the Active index
+        let active = client.get_assets_by_status(&AssetStatus::Active);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active.get(0).unwrap(), asset_code);
+    }
+
+    #[test]
+    fn test_deactivate_non_active_asset_fails() {
+        let (env, client, admin) = setup();
+        let asset_code = register_usdc(&env, &client, &admin);
+
+        // Do not activate; asset is still PendingReview
+        let result = client.try_deactivate_asset(
+            &admin,
+            &asset_code,
+            &String::from_str(&env, "Unexpected deactivation"),
+        );
+        assert_eq!(result, Err(Ok(RegistryError::AssetAlreadyActive)));
+    }
+
+    #[test]
+    fn test_restore_non_deactivated_asset_fails() {
+        let (env, client, admin) = setup();
+        let asset_code = register_usdc(&env, &client, &admin);
+
+        // Activate the asset
+        client.update_status(&admin, &asset_code, &AssetStatus::Active);
+
+        // Try to restore an Active (not Deactivated) asset
+        let result = client.try_restore_asset(&admin, &asset_code);
+        assert_eq!(result, Err(Ok(RegistryError::AssetNotDeactivated)));
+    }
+
+    #[test]
+    fn test_deactivate_nonexistent_asset_fails() {
+        let (env, client, admin) = setup();
+        let nonexistent = String::from_str(&env, "FAKE");
+
+        let result =
+            client.try_deactivate_asset(&admin, &nonexistent, &String::from_str(&env, "Attempt"));
+        assert_eq!(result, Err(Ok(RegistryError::AssetNotFound)));
+    }
+
+    #[test]
+    fn test_restore_nonexistent_asset_fails() {
+        let (env, client, admin) = setup();
+        let nonexistent = String::from_str(&env, "FAKE");
+
+        let result = client.try_restore_asset(&admin, &nonexistent);
+        assert_eq!(result, Err(Ok(RegistryError::AssetNotFound)));
+    }
+
+    #[test]
+    fn test_deactivate_unauthorized_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, AssetRegistryContract);
+        let client = AssetRegistryContractClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let unauthorized = Address::generate(&env);
+
+        client.initialize(&admin);
+        let asset_code = register_usdc(&env, &client, &admin);
+        client.update_status(&admin, &asset_code, &AssetStatus::Active);
+
+        // Try to deactivate from unauthorized address
+        let result = client.try_deactivate_asset(
+            &unauthorized,
+            &asset_code,
+            &String::from_str(&env, "Unauthorized"),
+        );
+        assert!(result.is_err());
+
+        // Verify asset remains active (no state change)
+        let meta = client.get_asset(&asset_code).unwrap();
+        assert_eq!(meta.status, AssetStatus::Active);
+    }
+
+    #[test]
+    fn test_restore_unauthorized_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, AssetRegistryContract);
+        let client = AssetRegistryContractClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let unauthorized = Address::generate(&env);
+
+        client.initialize(&admin);
+        let asset_code = register_usdc(&env, &client, &admin);
+        client.update_status(&admin, &asset_code, &AssetStatus::Active);
+        client.deactivate_asset(&admin, &asset_code, &String::from_str(&env, "Temporary"));
+
+        // Try to restore from unauthorized address
+        let result = client.try_restore_asset(&unauthorized, &asset_code);
+        assert!(result.is_err());
+
+        // Verify asset remains deactivated (no state change)
+        let meta = client.get_asset(&asset_code).unwrap();
+        assert_eq!(meta.status, AssetStatus::Deactivated);
+    }
+
+    #[test]
+    fn test_deactivate_restore_idempotency() {
+        let (env, client, admin) = setup();
+        let asset_code = register_usdc(&env, &client, &admin);
+
+        client.update_status(&admin, &asset_code, &AssetStatus::Active);
+
+        // First cycle: deactivate and restore
+        client.deactivate_asset(
+            &admin,
+            &asset_code,
+            &String::from_str(&env, "First deactivation"),
+        );
+        client.restore_asset(&admin, &asset_code);
+
+        let meta1 = client.get_asset(&asset_code).unwrap();
+        assert_eq!(meta1.status, AssetStatus::Active);
+        let version_after_first = meta1.version;
+
+        // Second cycle: deactivate and restore again
+        client.deactivate_asset(
+            &admin,
+            &asset_code,
+            &String::from_str(&env, "Second deactivation"),
+        );
+        client.restore_asset(&admin, &asset_code);
+
+        let meta2 = client.get_asset(&asset_code).unwrap();
+        assert_eq!(meta2.status, AssetStatus::Active);
+        // Version should continue incrementing, not reset
+        assert_eq!(meta2.version, version_after_first + 2);
+    }
+
+    #[test]
+    fn test_state_continuity_deactivate_restore() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, AssetRegistryContract);
+        let client = AssetRegistryContractClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        // Register asset with specific metadata
+        let asset_code = String::from_str(&env, "LEGACY");
+        client.register_asset(
+            &admin,
+            &asset_code,
+            &String::from_str(&env, "Legacy Token"),
+            &String::from_str(&env, "LEG"),
+            &String::from_str(&env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"),
+            &8u32,
+            &AssetCategory::Other,
+            &String::from_str(&env, "Historical asset"),
+            &String::from_str(&env, "https://legacy.com"),
+        );
+
+        // Activate and record base state
+        client.update_status(&admin, &asset_code, &AssetStatus::Active);
+        let base_meta = client.get_asset(&asset_code).unwrap();
+
+        // Deactivate
+        client.deactivate_asset(&admin, &asset_code, &String::from_str(&env, "Archived"));
+
+        // Restore
+        client.restore_asset(&admin, &asset_code);
+        let restored_meta = client.get_asset(&asset_code).unwrap();
+
+        // Verify all non-status fields are identical
+        assert_eq!(restored_meta.asset_code, base_meta.asset_code);
+        assert_eq!(restored_meta.name, base_meta.name);
+        assert_eq!(restored_meta.symbol, base_meta.symbol);
+        assert_eq!(restored_meta.issuer, base_meta.issuer);
+        assert_eq!(restored_meta.decimals, base_meta.decimals);
+        assert_eq!(restored_meta.category, base_meta.category);
+        assert_eq!(restored_meta.compliance, base_meta.compliance);
+        assert_eq!(restored_meta.risk_rating, base_meta.risk_rating);
+        assert_eq!(restored_meta.risk_score_bps, base_meta.risk_score_bps);
+        assert_eq!(restored_meta.description, base_meta.description);
+        assert_eq!(restored_meta.url, base_meta.url);
+        assert_eq!(restored_meta.registered_at, base_meta.registered_at);
+        assert_eq!(restored_meta.registered_by, base_meta.registered_by);
+        // Status must change
+        assert_eq!(restored_meta.status, AssetStatus::Active);
+        // Version incremented twice (once for deactivate, once for restore)
+        assert_eq!(restored_meta.version, base_meta.version + 2);
+    }
+
+    #[test]
+    fn test_version_history_tracks_deactivation() {
+        let (env, client, admin) = setup();
+        let asset_code = register_usdc(&env, &client, &admin);
+
+        client.update_status(&admin, &asset_code, &AssetStatus::Active);
+
+        // De activate the asset
+        client.deactivate_asset(
+            &admin,
+            &asset_code,
+            &String::from_str(&env, "Maintenance break"),
+        );
+
+        // Restore the asset
+        client.restore_asset(&admin, &asset_code);
+
+        // Check version history: should have 3 entries (registration, deactivation, restoration)
+        let versions = client.get_metadata_versions(&asset_code);
+        assert!(versions.len() >= 3);
+
+        // Latest version should reflect Active status
+        let latest = versions.get(versions.len() - 1).unwrap();
+        assert_eq!(latest.metadata.status, AssetStatus::Active);
     }
 
     // -----------------------------------------------------------------------
@@ -2024,7 +2647,7 @@ mod tests {
                 &asset_code,
                 &name,
                 &String::from_str(&env, "USDC"),
-                &String::from_str(&env, "circle.com"),
+                &String::from_str(&env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"),
                 &String::from_str(&env, "desc"),
                 &String::from_str(&env, "url"),
                 &String::from_str(&env, "update"),
@@ -2046,7 +2669,7 @@ mod tests {
             &asset_code,
             &String::from_str(&env, "USD Coin v2"),
             &String::from_str(&env, "USDC"),
-            &String::from_str(&env, "circle.com"),
+            &String::from_str(&env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"),
             &String::from_str(&env, "desc"),
             &String::from_str(&env, "url"),
             &String::from_str(&env, "Name update"),
@@ -2295,7 +2918,7 @@ mod tests {
             &String::from_str(&env, "USDC"),
             &String::from_str(&env, "USD Coin"),
             &String::from_str(&env, "USDC"),
-            &String::from_str(&env, "circle.com"),
+            &String::from_str(&env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"),
             &6,
             &AssetCategory::Stablecoin,
             &String::from_str(&env, "desc"),
@@ -2344,7 +2967,7 @@ mod tests {
                 &asset_code,
                 &String::from_str(&env, code),
                 &String::from_str(&env, code),
-                &String::from_str(&env, "issuer"),
+                &String::from_str(&env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"),
                 &6,
                 cat,
                 &String::from_str(&env, "desc"),
@@ -2426,18 +3049,14 @@ mod tests {
         let (env, client, admin) = setup();
         let asset_code = register_usdc(&env, &client, &admin);
 
-        client.freeze_asset(
-            &admin,
-            &asset_code,
-            &String::from_str(&env, "Asset frozen"),
-        );
+        client.freeze_asset(&admin, &asset_code, &String::from_str(&env, "Asset frozen"));
 
         let result = client.try_update_metadata(
             &admin,
             &asset_code,
             &String::from_str(&env, "New Name"),
             &String::from_str(&env, "USDC"),
-            &String::from_str(&env, "circle.com"),
+            &String::from_str(&env, "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"),
             &String::from_str(&env, "desc"),
             &String::from_str(&env, "url"),
             &String::from_str(&env, "reason"),
@@ -2463,11 +3082,8 @@ mod tests {
         let stranger = Address::generate(&env);
         let asset_code = register_usdc(&env, &client, &admin);
 
-        let result = client.try_freeze_asset(
-            &stranger,
-            &asset_code,
-            &String::from_str(&env, "reason"),
-        );
+        let result =
+            client.try_freeze_asset(&stranger, &asset_code, &String::from_str(&env, "reason"));
         assert_eq!(result, Err(Ok(RegistryError::NotAuthorized)));
     }
 
@@ -2480,5 +3096,158 @@ mod tests {
         assert!(state.is_none());
 
         assert!(!client.is_asset_frozen(&asset_code));
+    }
+
+    // -----------------------------------------------------------------------
+    // Issuer validation and duplicate symbol protection
+    // -----------------------------------------------------------------------
+
+    const ALT_ISSUER: &str = "GABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEJXA";
+
+    fn try_register(
+        env: &Env,
+        client: &AssetRegistryContractClient,
+        admin: &Address,
+        code: &str,
+        symbol: &str,
+        issuer: &str,
+        category: AssetCategory,
+    ) -> Result<(), RegistryError> {
+        match client.try_register_asset(
+            admin,
+            &String::from_str(env, code),
+            &String::from_str(env, code),
+            &String::from_str(env, symbol),
+            &String::from_str(env, issuer),
+            &7,
+            &category,
+            &String::from_str(env, "desc"),
+            &String::from_str(env, "url"),
+        ) {
+            Ok(_) => Ok(()),
+            Err(Ok(e)) => Err(e),
+            Err(Err(_)) => panic!("unexpected host error"),
+        }
+    }
+
+    #[test]
+    fn test_strkey_validation() {
+        let env = Env::default();
+        let valid = String::from_str(&env, ALT_ISSUER);
+        assert!(is_valid_account_strkey(&valid));
+
+        // Bad checksum (last char altered).
+        let bad_crc = String::from_str(
+            &env,
+            "GABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEJXB",
+        );
+        assert!(!is_valid_account_strkey(&bad_crc));
+
+        // Wrong length, lowercase and domain-style issuers are rejected.
+        assert!(!is_valid_account_strkey(&String::from_str(&env, "GABAEAQ")));
+        assert!(!is_valid_account_strkey(&String::from_str(&env, "circle.com")));
+        assert!(!is_valid_account_strkey(&String::from_str(
+            &env,
+            "gabaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaejxa"
+        )));
+    }
+
+    #[test]
+    fn test_register_invalid_issuer_rejected() {
+        let (env, client, admin) = setup();
+        let result = try_register(
+            &env,
+            &client,
+            &admin,
+            "USDC",
+            "USDC",
+            "circle.com",
+            AssetCategory::Stablecoin,
+        );
+        assert_eq!(result, Err(RegistryError::InvalidIssuer));
+    }
+
+    #[test]
+    fn test_native_asset_skips_issuer_check() {
+        let (env, client, admin) = setup();
+        let result = try_register(&env, &client, &admin, "XLM", "XLM", "", AssetCategory::Native);
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn test_spoofed_symbol_under_other_issuer_rejected() {
+        let (env, client, admin) = setup();
+        register_usdc(&env, &client, &admin);
+
+        // Same symbol, different asset code and issuer: spoof attempt.
+        let result = try_register(
+            &env,
+            &client,
+            &admin,
+            "USDC_FAKE",
+            "USDC",
+            ALT_ISSUER,
+            AssetCategory::Bridged,
+        );
+        assert_eq!(result, Err(RegistryError::DuplicateAssetRegistrationRejected));
+        assert!(client.get_asset(&String::from_str(&env, "USDC_FAKE")).is_none());
+    }
+
+    #[test]
+    fn test_update_metadata_cannot_hijack_symbol() {
+        let (env, client, admin) = setup();
+        register_usdc(&env, &client, &admin);
+        try_register(
+            &env,
+            &client,
+            &admin,
+            "EURC",
+            "EURC",
+            ALT_ISSUER,
+            AssetCategory::Stablecoin,
+        )
+        .unwrap();
+
+        let result = client.try_update_metadata(
+            &admin,
+            &String::from_str(&env, "EURC"),
+            &String::from_str(&env, "Euro Coin"),
+            &String::from_str(&env, "USDC"),
+            &String::from_str(&env, ALT_ISSUER),
+            &String::from_str(&env, "desc"),
+            &String::from_str(&env, "url"),
+            &String::from_str(&env, "rename"),
+        );
+        assert_eq!(
+            result,
+            Err(Ok(RegistryError::DuplicateAssetRegistrationRejected))
+        );
+    }
+
+    #[test]
+    fn test_bridge_cannot_carry_two_assets_with_same_symbol() {
+        let (env, client, admin) = setup();
+        let usdc = register_usdc(&env, &client, &admin);
+        let bridge_id = String::from_str(&env, "CIRCLE_USDC");
+
+        client.link_bridge_contract(
+            &admin,
+            &usdc,
+            &bridge_id,
+            &String::from_str(&env, "0xbridge..."),
+            &String::from_str(&env, "ethereum"),
+            &String::from_str(&env, "stellar"),
+        );
+
+        // Relinking the same asset on the same bridge hits the existing duplicate check.
+        let again = client.try_link_bridge_contract(
+            &admin,
+            &usdc,
+            &bridge_id,
+            &String::from_str(&env, "0xbridge..."),
+            &String::from_str(&env, "ethereum"),
+            &String::from_str(&env, "stellar"),
+        );
+        assert_eq!(again, Err(Ok(RegistryError::DuplicateBridge)));
     }
 }

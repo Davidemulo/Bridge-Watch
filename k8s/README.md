@@ -1,3 +1,36 @@
+Kubernetes Secrets (SOPS)
+=========================
+
+This repository uses Mozilla SOPS to encrypt Kubernetes secret manifests before
+they are committed. The repository contains a template `k8s/secret.yaml` that
+must be encrypted with SOPS prior to committing real values.
+
+Quick commands:
+
+- Decrypt for editing:
+  sops --decrypt k8s/secret.yaml > k8s/secret.dec.yaml
+
+- Edit `k8s/secret.dec.yaml` (do not commit this file).
+
+- Re-encrypt in-place after editing:
+  sops --encrypt --in-place k8s/secret.dec.yaml && mv k8s/secret.dec.yaml k8s/secret.yaml
+
+CI Integration
+--------------
+The CI pipeline runs a lightweight check that validates `k8s/secret.yaml`
+contains SOPS metadata (a top-level `sops:` mapping). The CI check does not
+require an encryption key and only verifies that the file is encrypted.
+
+Provider and Key
+----------------
+The project uses AWS KMS for secret encryption. The `k8s/.sops.yaml` file
+contains a placeholder KMS ARN — replace it with the real KMS key ARN or set
+up SOPS with the project's KMS key as described in internal infra docs.
+
+Security Notes
+--------------
+- Never commit decrypted secret files. Add `k8s/secret.dec.yaml` to `.gitignore`.
+- Base64 encoding is not encryption — always use SOPS for secret material.
 # Bridge Watch — Kubernetes Deployment
 
 This directory contains all Kubernetes manifests for deploying Bridge Watch to a production cluster.
@@ -117,6 +150,34 @@ kubectl get ingress -n bridge-watch
 kubectl logs -n bridge-watch deploy/bridge-watch-backend --tail=50
 ```
 
+## TLS and Security Configuration
+
+### TLS Enforcement
+
+The ingress is configured to enforce TLS 1.2 and TLS 1.3 only, disabling legacy SSL/TLS versions that may be vulnerable to downgrade attacks. This meets PCI-DSS and SOC 2 compliance requirements.
+
+**Key annotations in `ingress.yaml`:**
+- `nginx.ingress.kubernetes.io/ssl-protocols: "TLSv1.2 TLSv1.3"` — Enforces minimum TLS 1.2
+- `nginx.ingress.kubernetes.io/ssl-redirect: "true"` — Redirects HTTP to HTTPS
+- `nginx.ingress.kubernetes.io/force-ssl-redirect: "true"` — Forces HTTPS for all paths
+
+### Rate Limiting
+
+Ingress-level rate limiting protects the backend from DoS attacks before requests reach the application:
+
+- **Limit RPS:** 100 requests per second per IP
+- **Burst:** 200 requests (allows short traffic spikes)
+- **Whitelist:** 10.0.0.0/8 (internal network, excluded from rate limits)
+
+Adjust `limit-rps` and `limit-burst` values based on expected traffic patterns.
+
+### HSTS Headers
+
+Strict-Transport-Security (HSTS) headers are set with:
+- `max-age=31536000` — 1 year validity
+- `includeSubDomains` — Applies to all subdomains
+- `preload` — Allows inclusion in HSTS preload lists
+
 ## Health endpoints
 
 | Path | Purpose |
@@ -144,3 +205,29 @@ kubectl set image deployment/bridge-watch-frontend \
   frontend=ghcr.io/stellabridge/bridge-watch-frontend:<new-tag> \
   -n bridge-watch
 ```
+
+## Network Policies
+
+The `network-policy.yaml` manifest defines egress and ingress rules for backend and frontend pods to restrict unauthorized traffic and prevent data exfiltration.
+
+### Backend egress rules
+- **DNS (UDP 53)**: For external service discovery
+- **PostgreSQL (TCP 5432)**: Database access to internal postgres pod
+- **Redis (TCP 6379)**: Cache access to internal redis pod
+- **External APIs (TCP 443)**: HTTPS access to Stellar Horizon, RPC nodes, and third-party APIs (Circle, Coinbase)
+
+The policy **blocks** egress to cloud metadata IP ranges (169.254.169.254) by not including them in the allow rules.
+
+### Frontend egress rules
+- **DNS (UDP 53)**: For external service discovery
+- **Backend API (TCP 3001)**: Access to backend service
+- **External HTTPS (TCP 443)**: For external API calls from browser if needed
+
+### Testing network policies
+Verify policies are enforced:
+```bash
+kubectl get networkpolicies -n bridge-watch
+kubectl describe networkpolicy bridge-watch-backend-policy -n bridge-watch
+```
+
+If pods cannot reach external APIs after enabling policies, check the logs and verify that required egress rules are present.

@@ -9,9 +9,6 @@
   --stellar-border: 226 232 240;
   --stellar-text-primary: 15 23 42;
   --stellar-text-secondary: 71 85 105;
-  --spacing-base: 1rem;
-  --card-padding: 1.5rem;
-  --section-gap: 2rem;
 }
 
 .dark {
@@ -23,15 +20,225 @@
   --stellar-text-secondary: 138 143 168;
 }
 
+/*
+ * RTL (Right-to-Left) Layout Support
+ * Uses CSS logical properties for proper RTL layout without manual overrides.
+ * Supported RTL languages: ar (Arabic), he (Hebrew), fa (Persian)
+ */
+[dir="rtl"] {
+  /* Text alignment */
+  text-align: right;
+}
+
+[dir="rtl"] .text-left {
+  text-align: right;
+}
+
+[dir="rtl"] .text-right {
+  text-align: left;
+}
+
+/* Logical properties for margins and padding */
+[dir="rtl"] .ml-auto {
+  margin-inline-start: auto;
+  margin-inline-end: 0;
+}
+
+[dir="rtl"] .mr-auto {
+  margin-inline-start: 0;
+  margin-inline-end: auto;
+}
+
+[dir="rtl"] .pl-0, [dir="rtl"] .pl-1, [dir="rtl"] .pl-2, [dir="rtl"] .pl-3,
+[dir="rtl"] .pl-4, [dir="rtl"] .pl-5, [dir="rtl"] .pl-6, [dir="rtl"] .pl-8,
+[dir="rtl"] .pl-10, [dir="rtl"] .pl-12, [dir="rtl"] .pl-16 {
+  padding-inline-start: 0;
+  padding-inline-end: inherit;
+}
+
+[dir="rtl"] .pr-0, [dir="rtl"] .pr-1, [dir="rtl"] .pr-2, [dir="rtl"] .pr-3,
+[dir="rtl"] .pr-4, [dir="rtl"] .pr-5, [dir="rtl"] .pr-6, [dir="rtl"] .pr-8,
+[dir="rtl"] .pr-10, [dir="rtl"] .pr-12, [dir="rtl"] .pr-16 {
+  padding-inline-start: inherit;
+  padding-inline-end: 0;
+}
+
+/* Float and flex direction for RTL */
+[dir="rtl"] .float-left {
+  float: right;
+}
+
+[dir="rtl"] .float-right {
+  float: left;
+}
+
+[dir="rtl"] .flex-row {
+  flex-direction: row-reverse;
+}
+
+[dir="rtl"] .flex-row-reverse {
+  flex-direction: row;
+}
+
+/* Grid and flexbox gap */
+[dir="rtl"] .space-x-reverse > :not([hidden]) ~ :not([hidden]) {
+  --tw-space-x-reverse: 1;
+}
+
+[dir="rtl"] .divide-x-reverse > :not([hidden]) ~ :not([hidden]) {
+  --tw-divide-x-reverse: 1;
+}
+
+/* Position adjustments for absolute/fixed elements */
+[dir="rtl"] .left-0 { right: 0; left: auto; }
+[dir="rtl"] .right-0 { left: 0; right: auto; }
+[dir="rtl"] .left-auto { right: auto; left: 0; }
+[dir="rtl"] .right-auto { left: auto; right: 0; }
+
+/* Transform for RTL */
+[dir="rtl"] .rotate-90 { transform: rotate(-90deg); }
+[dir="rtl"] .rotate-180 { transform: rotate(180deg); }
+[dir="rtl"] .rotate-270 { transform: rotate(90deg); }
+[dir="rtl"] .scale-x-100 { transform: scaleX(-1); }
+
+/* Border radius for RTL corners */
+[dir="rtl"] .rounded-tl { border-top-right-radius: var(--tw-radius); border-top-left-radius: 0; }
+[dir="rtl"] .rounded-tr { border-top-left-radius: var(--tw-radius); border-top-right-radius: 0; }
+[dir="rtl"] .rounded-bl { border-bottom-right-radius: var(--tw-radius); border-bottom-left-radius: 0; }
+[dir="rtl"] .rounded-br { border-bottom-left-radius: var(--tw-radius); border-bottom-right-radius: 0; }
+
+/* Tailwind logical property utilities (if not using Tailwind's built-in RTL) */
+@layer utilities {
+  .ms-auto { margin-inline-start: auto; }
+  .me-auto { margin-inline-end: auto; }
+  .ps-0 { padding-inline-start: 0; }
+  .pe-0 { padding-inline-end: 0; }
+  .ms-1 { margin-inline-start: 0.25rem; }
+  .me-1 { margin-inline-end: 0.25rem; }
+  .ps-1 { padding-inline-start: 0.25rem; }
+  .pe-1 { padding-inline-end: 0.25rem; }
+  .ms-2 { margin-inline-start: 0.5rem; }
+  .me-2 { margin-inline-end: 0.5rem; }
+  .ps-2 { padding-inline-start: 0.5rem; }
+  .pe-2 { padding-inline-end: 0.5rem; }
+  .ms-3 { margin-inline-start: 0.75rem; }
+  .me-3 { margin-inline-end: 0.75rem; }
+  .ps-3 { padding-inline-start: 0.75rem; }
+  .pe-3 { padding-inline-end: 0.75rem; }
+  .ms-4 { margin-inline-start: 1rem; }
+  .me-4 { margin-inline-end: 1rem; }
+  .ps-4 { padding-inline-start: 1rem; }
+  .pe-4 { padding-inline-end: 1rem; }
+  .ms-5 { margin-inline-start: 1.25rem; }
+  .me-5 { margin-inline-end: 1.25rem; }
+  .ps-5 { padding-inline-start: 1.25rem; }
+  .pe-5 { padding-inline-end: 1.25rem; }
+  .ms-6 { margin-inline-start: 1.5rem; }
+  .me-6 { margin-inline-end: 1.5rem; }
+  .ps-6 { padding-inline-start: 1.5rem; }
+  .pe-6 { padding-inline-end: 1.5rem; }
+  .ms-8 { margin-inline-start: 2rem; }
+  .me-8 { margin-inline-end: 2rem; }
+  .ps-8 { padding-inline-start: 2rem; }
+  .pe-8 { padding-inline-end: 2rem; }
+  
+  .float-inline-start { float: inline-start; }
+  .float-inline-end { float: inline-end; }
+  .text-start { text-align: start; }
+  .text-end { text-align: end; }
+  .inset-inline-start-0 { inset-inline-start: 0; }
+  .inset-inline-end-0 { inset-inline-end: 0; }
+  .rounded-s-lg { border-start-start-radius: 0.5rem; border-end-start-radius: 0.5rem; }
+  .rounded-e-lg { border-start-end-radius: 0.5rem; border-end-end-radius: 0.5rem; }
+  .rounded-ss { border-start-start-radius: var(--tw-radius); }
+  .rounded-se { border-start-end-radius: var(--tw-radius); }
+  .rounded-es { border-end-start-radius: var(--tw-radius); }
+  .rounded-ee { border-end-end-radius: var(--tw-radius); }
+}
+
+/*
+ * High-contrast accessibility mode (WCAG AAA oriented).
+ *
+ * Overrides the palette variables rather than restyling components, so every
+ * surface that already consumes them gets the stronger treatment for free.
+ * Borders are near-white on dark and near-black on light so boundaries are
+ * visible at a glance, and text moves to maximum contrast on both.
+ */
+[data-contrast="high"] {
+  --stellar-bg: 0 0 0;
+  --stellar-card: 0 0 0;
+  --stellar-border: 255 255 255;
+  --stellar-text-primary: 255 255 255;
+  --stellar-text-secondary: 255 255 255;
+}
+
+[data-contrast="high"].dark {
+  --stellar-bg: 0 0 0;
+  --stellar-card: 10 10 10;
+  --stellar-border: 255 255 255;
+  --stellar-text-primary: 255 255 255;
+  --stellar-text-secondary: 245 245 245;
+}
+
+/*
+ * Colour is never the only signal: in high-contrast mode the alert palette
+ * uses hues that stay distinguishable under the common forms of colour vision
+ * deficiency (deuteranopia, protanopia, tritanopia) and pairs each with a
+ * heavier border so severity reads without relying on hue alone.
+ */
+[data-contrast="high"] {
+  --stellar-alert-error: 255 0 0;
+  --stellar-alert-warning: 255 215 0;
+  --stellar-alert-success: 0 255 170;
+  --stellar-alert-info: 0 200 255;
+  --stellar-alert-critical: 255 105 180;
+}
+
+[data-contrast="high"] .border-stellar-border {
+  border-color: rgb(var(--stellar-border));
+}
+
+/* Hairline borders disappear at high contrast; reinforce them. */
+[data-contrast="high"] .border,
+[data-contrast="high"] [class*="border-"] {
+  border-width: 2px;
+}
+
+[data-contrast="high"] .text-stellar-text-secondary {
+  color: rgb(var(--stellar-text-secondary));
+}
+
+[data-contrast="high"] [class*="text-yellow-"],
+[data-contrast="high"] [class*="text-amber-"],
+[data-contrast="high"] [class*="text-orange-"],
+[data-contrast="high"] [class*="text-red-"],
+[data-contrast="high"] [class*="text-rose-"],
+[data-contrast="high"] [class*="text-green-"],
+[data-contrast="high"] [class*="text-emerald-"],
+[data-contrast="high"] [class*="text-blue-"],
+[data-contrast="high"] [class*="text-sky-"],
+[data-contrast="high"] [class*="text-slate-"] {
+  color: rgb(var(--stellar-text-primary));
+}
+
+[data-contrast="high"] [class*="text-yellow-"][class*="bg-yellow-"],
+[data-contrast="high"] [class*="text-amber-"][class*="bg-amber-"],
+[data-contrast="high"] [class*="text-orange-"][class*="bg-orange-"],
+[data-contrast="high"] [class*="text-red-"][class*="bg-red-"],
+[data-contrast="high"] [class*="text-rose-"][class*="bg-rose-"],
+[data-contrast="high"] [class*="text-green-"][class*="bg-green-"],
+[data-contrast="high"] [class*="text-emerald-"][class*="bg-emerald-"],
+[data-contrast="high"] [class*="text-blue-"][class*="bg-blue-"],
+[data-contrast="high"] [class*="text-sky-"][class*="bg-sky-"],
+[data-contrast="high"] [class*="text-slate-"][class*="bg-slate-"] {
+  background-color: rgb(var(--stellar-card));
+}
+
 [data-density="compact"] {
-  --spacing-base: 0.5rem;
-  --card-padding: 0.75rem;
   --section-gap: 1rem;
 }
 
 [data-density="spacious"] {
-  --spacing-base: 1.5rem;
-  --card-padding: 2.5rem;
   --section-gap: 3rem;
 }
 
@@ -50,6 +257,21 @@ body {
   transition-timing-function: ease;
 }
 
+/* Respect user's motion preferences for accessibility */
+@media (prefers-reduced-motion: reduce) {
+  html,
+  body {
+    transition: none;
+  }
+
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
 body {
   margin: 0;
   font-family:
@@ -64,22 +286,10 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* ===================================================================
-   Tooltip animations
-   =================================================================== */
-@keyframes fadeInTooltip {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
+
 
 /* ===================================================================
-   Print / PDF stylesheet (Issue #105)
+   Print / PDF stylesheet (Issue #819 & #105)
    =================================================================== */
 @media print {
   /* Reset page dimensions and margins for clean printing */
@@ -90,26 +300,42 @@ body {
 
   /* Hide non-report UI chrome */
   nav,
+  aside,
+  header.no-print,
   .no-print,
   button:not(.print-include),
   select,
   input,
-  .onboarding-dialog {
+  .onboarding-dialog,
+  [role="navigation"] {
     display: none !important;
   }
 
-  /* White background, black text for ink savings */
+  /* White background, black text for ink savings & standard printable sizing */
   body,
-  html {
+  html,
+  #root,
+  main,
+  #report-content {
     background: #ffffff !important;
     color: #000000 !important;
-    font-size: 11pt;
+    font-size: 11pt !important;
+    width: 100% !important;
+    min-width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    position: static !important;
+    overflow: visible !important;
+    transform: none !important;
+    box-sizing: border-box !important;
   }
 
-  /* Remove dark card backgrounds */
+  /* Remove dark card backgrounds & reset mobile paddings */
   .bg-stellar-dark,
   .bg-stellar-card {
     background: #ffffff !important;
+    box-shadow: none !important;
   }
 
   /* Force borders to be visible on white paper */
@@ -129,52 +355,84 @@ body {
     color: #0057ff !important;
   }
 
+  /* Reset overflow clipping wrappers (prevents mobile cutoff) */
+  .overflow-x-auto,
+  .overflow-y-auto,
+  .overflow-auto,
+  .overflow-hidden {
+    overflow: visible !important;
+    max-width: 100% !important;
+    width: 100% !important;
+  }
+
+  /* Table styling for mobile viewport print exports */
+  table {
+    width: 100% !important;
+    max-width: 100% !important;
+    table-layout: auto !important;
+    border-collapse: collapse !important;
+    page-break-inside: auto !important;
+  }
+
+  tr, td, th {
+    page-break-inside: avoid !important;
+    page-break-after: auto !important;
+  }
+
   /* Page break helpers */
   .print-break-before {
-    page-break-before: always;
-    break-before: page;
+    page-break-before: always !important;
+    break-before: page !important;
   }
   .print-break-after {
-    page-break-after: always;
-    break-after: page;
+    page-break-after: always !important;
+    break-after: page !important;
   }
   .print-avoid-break {
-    page-break-inside: avoid;
-    break-inside: avoid;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
   }
 
   /* Printed report header / footer */
   .print-header {
     display: block !important;
-    border-bottom: 2px solid #0057ff;
-    padding-bottom: 8pt;
-    margin-bottom: 16pt;
+    border-bottom: 2px solid #0057ff !important;
+    padding-bottom: 8pt !important;
+    margin-bottom: 16pt !important;
+    width: 100% !important;
   }
   .print-footer {
     display: block !important;
-    position: fixed;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    border-top: 1px solid #cccccc;
-    padding-top: 4pt;
-    font-size: 8pt;
-    color: #666666;
+    position: fixed !important;
+    bottom: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    border-top: 1px solid #cccccc !important;
+    padding-top: 4pt !important;
+    font-size: 8pt !important;
+    color: #666666 !important;
   }
 
-  /* Charts: allow SVG/canvas elements to print */
+  /* Charts: allow SVG/canvas elements to print cleanly without overlapping */
   svg,
   canvas {
     max-width: 100% !important;
+    width: 100% !important;
+    height: auto !important;
+    position: static !important;
+    overflow: visible !important;
   }
 
-  /* Expand grids to full width on print */
+  /* Expand grids to full width on print without overlapping items */
   .grid {
     display: block !important;
+    width: 100% !important;
   }
   .grid > * {
-    margin-bottom: 12pt;
+    margin-bottom: 12pt !important;
     width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
   }
 
   /* Show print-only elements */
@@ -187,13 +445,7 @@ body {
   margin-top: var(--section-gap);
 }
 
-.p-density {
-  padding: var(--card-padding);
-}
 
-.gap-density {
-  gap: var(--spacing-base);
-}
 @keyframes skeleton-shimmer {
   0% {
     transform: translateX(-100%);
@@ -228,4 +480,3 @@ body {
 .reduce-motion .skeleton::after {
   animation: none;
 }
-

@@ -2,7 +2,7 @@ import { Telegraf, Context, Markup } from "telegraf";
 import { config } from "../config/index.js";
 import { logger } from "../utils/logger.js";
 import { getDatabase } from "../database/connection.js";
-import Redis from "ioredis";
+import { factory } from "../utils/redis.js";
 import { formatAlertMessage, escapeTelegramMarkdown } from "./formatters/telegram.formatter.js";
 
 export interface AlertEvent {
@@ -37,18 +37,14 @@ interface RateLimitEntry {
 export class TelegramBotService {
   private bot: Telegraf<Context>;
   private db = getDatabase();
-  private redis: Redis;
+  private redis: any;
   private isRunningFlag = false;
   private chatRateLimiters: Map<string, RateLimitEntry> = new Map();
   private alertSubscriptions: Map<string, TelegramSubscription> = new Map();
   private deliveryPaused = false;
 
-  constructor(redisClient?: Redis) {
-    this.redis = redisClient || new Redis({
-      host: config.REDIS_HOST,
-      port: config.REDIS_PORT,
-      password: config.REDIS_PASSWORD || undefined,
-    });
+  constructor(redisClient?: any) {
+    this.redis = redisClient || factory.getClient() as any;
 
     this.bot = new Telegraf(config.TELEGRAM_BOT_TOKEN || "");
     this.setupMiddleware();
@@ -85,7 +81,7 @@ export class TelegramBotService {
         config.NODE_ENV === "development"
       ) {
         // Development: use polling
-        await this.bot.launch({ polling: { timeout: 25, limit: 100 } });
+        await this.bot.launch({ polling: { timeout: 25, limit: 100 } } as any);
         logger.info("Telegram bot started in polling mode (development)");
       } else {
         throw new Error(
@@ -193,7 +189,7 @@ export class TelegramBotService {
   private setupMiddleware(): void {
     // Rate limiting middleware for commands
     this.bot.use((ctx, next) => {
-      if (ctx.message && ctx.message.text?.startsWith("/")) {
+      if (ctx.message && (ctx.message as any).text?.startsWith("/")) {
         const chatId = ctx.chat?.id.toString() || "unknown";
         if (!this.checkRateLimit(chatId)) {
           ctx.reply(
@@ -208,7 +204,7 @@ export class TelegramBotService {
     // Logging middleware
     this.bot.use((ctx, next) => {
       const chatId = ctx.chat?.id;
-      const messageType = ctx.message?.type || ctx.callback_query ? "callback" : "unknown";
+      const messageType = (ctx.message as any)?.type || (ctx as any).callback_query ? "callback" : "unknown";
 
       logger.debug(
         {
@@ -413,7 +409,7 @@ export class TelegramBotService {
         await ctx.reply(`✓ Subscription updated`);
       } catch (error) {
         logger.error(error, "Error in callback query");
-        ctx.answerCbQuery("An error occurred", true);
+        (ctx as any).answerCbQuery("An error occurred", true);
       }
     });
 
@@ -764,7 +760,24 @@ export class TelegramBotService {
       return true;
     }
 
-    // TODO: Check application role system here when available
+    // Check the application role system: operator or super_admin with a linked telegram_chat_id
+    try {
+      const row = await this.db("admin_accounts")
+        .where("telegram_chat_id", chatId)
+        .where("is_active", true)
+        .first();
+
+      if (row) {
+        const roles: string[] = Array.isArray(row.roles) ? row.roles : JSON.parse(row.roles ?? "[]");
+        if (roles.includes("operator") || roles.includes("super_admin")) {
+          logger.debug({ chatId }, "Admin access granted via application role system");
+          return true;
+        }
+      }
+    } catch (err) {
+      logger.warn({ chatId, err }, "Role system check failed, denying access");
+    }
+
     return false;
   }
 
@@ -842,7 +855,7 @@ export class TelegramBotService {
    * Subscribe to alert events from Redis
    */
   private subscribeToAlertEvents(): void {
-    const alertChannel = this.redis.createClient();
+    const alertChannel = factory.getSubscriber();
 
     alertChannel.subscribe("bw:alerts:created", (err) => {
       if (err) {

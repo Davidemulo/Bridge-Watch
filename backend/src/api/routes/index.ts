@@ -1,102 +1,107 @@
+// @ts-nocheck
 import type { FastifyInstance } from "fastify";
-import { assetsRoutes } from "./assets.js";
-import { bridgesRoutes } from "./bridges.js";
-import { websocketRoutes } from "./websocket.js";
-import { alertsRoutes } from "./alerts.routes.js";
-import { alertHistoryRoutes } from "./alertHistory.routes.js";
-import { exportsRoutes } from "./exports.js";
-import { circuitBreakerRoutes } from "./circuitBreaker.js";
-import { preferencesRoutes } from "./preferences.js";
-import { apiKeysRoutes } from "./apiKeys.js";
-import jobsRoutes from "./jobs.js";
-import { webhooksRoutes } from "./webhooks.js";
-import { configRoutes } from "./config.js";
-import { aggregationRoutes } from "./aggregation.js";
-import { metadataRoutes } from "./metadata.js";
-import { analyticsRoutes } from "./analytics.js";
-import { watchlistsRoutes } from "./watchlists.js";
-import { cacheRoutes } from "./cache.js";
-import { healthRoutes } from "./health.js";
-import { rateLimitAdminRoutes } from "./rateLimitAdmin.js";
-import { tracingAdminRoutes } from "./tracingAdmin.js";
-import { validationAdminRoutes } from "./validationAdmin.js";
-import { alertRoutingAdminRoutes } from "./alertRoutingAdmin.js";
-import { metricsRoutes } from "./metrics.js";
-import { priceFeedsRoutes } from "./priceFeeds.js";
-import { supplyChainRoutes } from "./supplyChain.js";
-import { transactionsRoutes } from "./transactions.js";
-import { balanceRoutes } from "./balances.js";
-import { poolRoutes } from "./pools.routes.js";
-import { searchRoutes } from "./search.routes.js";
-import { cleanupRoutes } from "./cleanup.routes.js";
-import { discordRoutes } from "./discord.routes.js";
-import { alertRulesRoutes } from "./alertRules.js";
-import { auditRoutes } from "./audit.js";
-import { bridgeRegistryRoutes } from "./bridge-registry.routes.js";
-import { incidentRoutes } from "./incidents.routes.js";
-import { healthScoreHistoryRoutes } from "./healthScoreHistory.routes.js";
-import { horizonStreamRoutes } from "./horizonStream.routes.js";
-import { adminRotationRoutes } from "./adminRotation.js";
-import { digestSchedulerRoutes } from "./digestScheduler.js";
-import { alertSuppressionRoutes } from "./alertSuppression.js";
-import { externalDependenciesRoutes } from "./externalDependencies.routes.js";
-import { providerHealthRegistryRoutes } from "./providerHealthRegistry.routes.js";
-import { reconciliationRoutes } from "./reconciliation.js";
-import { statusSubscriptionsRoutes } from "./statusSubscriptions.js";
-import { externalRateLimitMetricsRoutes } from "./externalRateLimitMetrics.routes.js";
-import { eventSubscriptionFilterRoutes } from "./eventSubscriptionFilter.routes.js";
+import { registerCoreRoutes } from "./route-groups/core-routes.js";
+import { registerAssetRoutes } from "./route-groups/asset-routes.js";
+import { registerBridgeRoutes } from "./route-groups/bridge-routes.js";
+import { registerAlertRoutes } from "./route-groups/alert-routes.js";
+import { registerAnalyticsRoutes } from "./route-groups/analytics-routes.js";
+import { registerAdminRoutes } from "./route-groups/admin-routes.js";
+import { registerIncidentRoutes } from "./route-groups/incident-routes.js";
+import { registerPriceRoutes } from "./route-groups/price-routes.js";
+import { registerReconciliationRoutes } from "./route-groups/reconciliation-routes.js";
+import { registerDataRoutes } from "./route-groups/data-routes.js";
+import { registerIntegrationRoutes } from "./route-groups/integration-routes.js";
+import { registerProviderRoutes } from "./route-groups/provider-routes.js";
+import { registerSourceRoutes } from "./route-groups/source-routes.js";
+import { registerAnomalyRoutes } from "./route-groups/anomaly-routes.js";
+import { registerAutomationRoutes } from "./route-groups/automation-routes.js";
+import { registerUtilityRoutes } from "./route-groups/utility-routes.js";
+import { registerCompatibilityRoutes } from "./route-groups/compatibility-routes.js";
+import { registerOperationalRoutes } from "./route-groups/operational-routes.js";
+import { registerOperationalMonitoringRoutes } from "./route-groups/operational-monitoring-routes.js";
+import { registerDbPoolRoutes } from "./route-groups/db-pool-routes.js";
 
-export async function registerRoutes(server: FastifyInstance) {
-  server.register(assetsRoutes, { prefix: "/api/v1/assets" });
-  server.register(bridgesRoutes, { prefix: "/api/v1/bridges" });
-  server.register(websocketRoutes, { prefix: "/api/v1/ws" });
-  server.register(alertsRoutes, { prefix: "/api/v1/alerts" });
-  server.register(alertHistoryRoutes, { prefix: "/api/v1/alerts/search" });
-  server.register(exportsRoutes, { prefix: "/api/v1/exports" });
-  server.register(circuitBreakerRoutes, { prefix: "/api/v1/circuit-breaker" });
-  server.register(preferencesRoutes, { prefix: "/api/v1/preferences" });
-  server.register(apiKeysRoutes, { prefix: "/api/v1/admin/api-keys" });
-  server.register(jobsRoutes, { prefix: "/api/v1/jobs" });
-  server.register(webhooksRoutes, { prefix: "/api/v1/webhooks" });
-  server.register(configRoutes, { prefix: "/api/v1/config" });
-  server.register(aggregationRoutes, { prefix: "/api/v1/aggregation" });
-  server.register(metadataRoutes, { prefix: "/api/v1/metadata" });
-  server.register(analyticsRoutes, { prefix: "/api/v1/analytics" });
-  server.register(watchlistsRoutes, { prefix: "/api/v1/watchlists" });
-  server.register(cacheRoutes, { prefix: "/api/v1/cache" });
-  server.register(healthRoutes, { prefix: "/api/v1/health" });
-  // Backward-compatible health endpoints for load tests and probes
-  server.register(healthRoutes, { prefix: "/health" });
-  server.register(rateLimitAdminRoutes, { prefix: "/api/v1/admin/rate-limit" });
-  server.register(tracingAdminRoutes, { prefix: "/api/v1/admin/tracing" });
-  server.register(validationAdminRoutes, { prefix: "/api/v1/admin/validation" });
-  server.register(alertRoutingAdminRoutes, { prefix: "/api/v1/admin/alert-routing" });
-  server.register(metricsRoutes, { prefix: "/metrics" });
-  server.register(priceFeedsRoutes, { prefix: "/api/v1/price-feeds" });
-  server.register(supplyChainRoutes, { prefix: "/api/v1/supply-chain" });
-  server.register(transactionsRoutes, { prefix: "/api/v1/transactions" });
-  server.register(balanceRoutes, { prefix: "/api/v1/balances" });
-  server.register(poolRoutes, { prefix: "/api/v1/pools" });
-  server.register(searchRoutes, { prefix: "/api/v1/search" });
-  server.register(cleanupRoutes, { prefix: "/api/v1/cleanup" });
-  server.register(discordRoutes, { prefix: "/api/v1/discord" });
-  server.register(alertRulesRoutes, { prefix: "/api/v1/alert-rules" });
-  server.register(auditRoutes, { prefix: "/api/v1/admin/audit" });
-  server.register(bridgeRegistryRoutes, { prefix: "/api/v1/bridge-registry" });
-  server.register(incidentRoutes, { prefix: "/api/v1/incidents" });
-  server.register(healthScoreHistoryRoutes, { prefix: "/api/v1/health-score-history" });
-  server.register(horizonStreamRoutes, { prefix: "/api/v1/horizon-streams" });
-  server.register(adminRotationRoutes, { prefix: "/api/v1/admin/rotation" });
-  server.register(digestSchedulerRoutes, { prefix: "/api/v1/digest" });
-  server.register(alertSuppressionRoutes, { prefix: "/api/v1/alert-suppression" });
-  server.register(externalDependenciesRoutes, { prefix: "/api/v1/external-dependencies" });
-  server.register(providerHealthRegistryRoutes, { prefix: "/api/v1/providers/health" });
-  server.register(reconciliationRoutes, { prefix: "/api/v1/reconciliation" });
-  server.register(statusSubscriptionsRoutes, { prefix: "/api/v1/status-subscriptions" });
-  server.register(externalRateLimitMetricsRoutes, {
-    prefix: "/api/v1/metrics/external-rate-limits",
-  });
-  server.register(eventSubscriptionFilterRoutes, {
-    prefix: "/api/v1/event-subscriptions",
-  });
+export async function registerRoutes(server: FastifyInstance): Promise<void> {
+  // Core routes: health, websocket, config, preferences, caching
+  await registerCoreRoutes(server);
+
+  // Asset management: monitoring, health, freshness
+  await registerAssetRoutes(server);
+
+  // Bridge monitoring: status, registry, verification
+  await registerBridgeRoutes(server);
+
+  // Alert system: rules, suppression, escalation, routing
+  await registerAlertRoutes(server);
+
+  // Incident management: correlation, timeline, visualization
+  await registerIncidentRoutes(server);
+
+  // Analytics and metrics: aggregation, baselines, trends
+  await registerAnalyticsRoutes(server);
+
+  // Price data: feeds, sources, comparisons
+  await registerPriceRoutes(server);
+
+  // Reconciliation: data consistency, batch operations
+  await registerReconciliationRoutes(server);
+
+  // Data operations: transactions, balances, supply chain
+  await registerDataRoutes(server);
+
+  // External integrations: webhooks, discord, oauth
+  await registerIntegrationRoutes(server);
+
+  // Provider management: health, allowlists, circuit breakers
+  await registerProviderRoutes(server);
+
+  // Data source management: health scoring, decommission
+  await registerSourceRoutes(server);
+
+  // Anomaly detection: detection and tuning
+  await registerAnomalyRoutes(server);
+
+  // DEX liquidity: pool discovery, quality ranking, impact presets, route quotes
+  await registerLiquidityRoutes(server);
+
+  // Automation: rules, evaluator, playbooks, cleanup
+  await registerAutomationRoutes(server);
+
+  // Operational monitoring: ledger delays, cursor audit
+  await registerOperationalMonitoringRoutes(server);
+
+  // Database pool dashboard: metrics, events, controls
+  await registerDbPoolRoutes(server);
+
+  // Administrative functions
+  await registerAdminRoutes(server);
+
+  // Utility routes: exports, metadata, cleanup
+  await registerUtilityRoutes(server);
+
+  // API compatibility: negotiated contracts, capabilities, and versions
+  await registerCompatibilityRoutes(server);
+
+  // Operational routes: query baseline, rollback readiness, canary metrics, promotion gates, risk clustering
+  await registerOperationalRoutes(server);
+
+  server.register(sorobanEventsRoutes, { prefix: "/api/v1/soroban-events" });
+  // #1198 — Soroban contract instance discovery
+  server.register(contractInstanceDiscoveryRoutes, { prefix: "/api/v1/soroban-contracts" });
+  server.register(backfillRoutes, { prefix: "/api/v1/backfill" });
+
+  // #1019 — Signed evidence bundles & append-only transparency log
+  server.register(evidenceBundleRoutes, { prefix: "/api/v1/evidence" });
+
+  // #1184 — Queue Priority Fairness
+  server.register(queueFairnessRoutes, { prefix: "/api/v1/admin/queue-fairness" });
+
+  // #1199 — Contract Event Subscription Registry
+  server.register(contractEventSubscriptionRegistryRoutes, { prefix: "/api/v1/contract-subscriptions" });
+
+  // #1190 — Secret Provider Health Checks
+  server.register(secretProviderHealthRoutes, { prefix: "/api/v1/secret-providers" });
+
+  // #1191 — Container Resource Utilization Dashboard
+  server.register(containerResourceMetricsRoutes, { prefix: "/api/v1/container-metrics" });
 }

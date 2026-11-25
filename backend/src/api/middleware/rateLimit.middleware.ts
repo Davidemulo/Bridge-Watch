@@ -278,10 +278,7 @@ async function checkSlidingWindow(
 // ---------------------------------------------------------------------------
 
 export async function registerRateLimiting(server: FastifyInstance): Promise<void> {
-  if (
-    config.NODE_ENV === "test" &&
-    process.env.ENABLE_RATE_LIMIT_IN_TESTS !== "true"
-  ) {
+  if (config.NODE_ENV === "test" && config.ENABLE_RATE_LIMIT_IN_TESTS !== true) {
     server.addHook("preHandler", async (_request, reply) => {
       reply.header("X-RateLimit-Tier", "trusted");
     });
@@ -391,6 +388,23 @@ export async function registerRateLimiting(server: FastifyInstance): Promise<voi
       `${effectiveLimit};w=${Math.floor(effectiveWindow / 1000)}`
     );
     reply.header("X-RateLimit-Tier", tier);
+
+    // ---- Warn when approaching the rate limit threshold (≤10% remaining) --
+    if (!denied && bindingResult.remaining <= Math.ceil(bindingResult.limit * 0.1)) {
+      logger.warn(
+        {
+          ip,
+          hasApiKey: apiKey !== undefined,
+          tier,
+          routeGroup,
+          remaining: bindingResult.remaining,
+          limit: bindingResult.limit,
+          threshold: "10%",
+          resetAt: new Date(bindingResult.resetMs).toISOString(),
+        },
+        "Rate limit threshold approaching"
+      );
+    }
 
     // ---- Reject if over limit --------------------------------------------
     if (denied) {

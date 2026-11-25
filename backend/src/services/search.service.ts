@@ -2,6 +2,11 @@ import type { Knex } from "knex";
 import { getDatabase } from "../database/connection.js";
 import { logger } from "../utils/logger.js";
 
+const QUERY_TIMEOUT_MS = 30_000;
+export const DEFAULT_SEARCH_LIMIT = 25;
+export const MAX_SEARCH_LIMIT = 100;
+export const MAX_SEARCH_OFFSET = 1_000;
+
 export type SearchEntityType = "asset" | "bridge" | "incident" | "alert";
 
 export interface SearchResult {
@@ -29,6 +34,16 @@ export interface SearchSuggestion {
   count: number;
 }
 
+export interface FacetValueCount {
+  value: string;
+  count: number;
+}
+
+export interface AssetSearchFacets {
+  bridgeProvider: FacetValueCount[];
+  sourceChain: FacetValueCount[];
+}
+
 interface SearchDocumentRecord {
   document_key: string;
   entity_type: SearchEntityType;
@@ -42,6 +57,7 @@ interface SearchDocumentRecord {
   visibility: string;
   source_updated_at: string | Date;
   indexed_at: string | Date;
+  total_count?: number | string;
 }
 
 interface SearchIndexDocumentInput {
@@ -84,8 +100,23 @@ const SYNONYM_MAP: Record<string, string[]> = {
 export class SearchService {
   private readonly db = getDatabase();
 
-  async search(searchQuery: SearchQuery): Promise<{ results: SearchResult[]; total: number }> {
-    const { query, type, limit = 20, offset = 0, fuzzy = true, filters = {} } = searchQuery;
+  async search(
+    searchQuery: SearchQuery
+  ): Promise<{ results: SearchResult[]; total: number; facets?: AssetSearchFacets }> {
+    const { query, type, fuzzy = true, filters = {} } = searchQuery;
+    const limit = this.normalizePaginationValue(
+      searchQuery.limit,
+      DEFAULT_SEARCH_LIMIT,
+      MAX_SEARCH_LIMIT,
+      "limit"
+    );
+    const offset = this.normalizePaginationValue(
+      searchQuery.offset,
+      0,
+      MAX_SEARCH_OFFSET,
+      "offset",
+      true
+    );
 
     if (!query || query.trim().length < 2) {
       return { results: [], total: 0 };
@@ -102,9 +133,43 @@ export class SearchService {
     const results = rankedResults.slice(offset, offset + limit);
     await this.trackSearchAnalytics(query, undefined, rankedResults.length, filters);
 
+    const facets = type === "asset" ? this.buildAssetFacets(rankedResults) : undefined;
+
     return {
       results,
-      total: rankedResults.length,
+      total: Number(candidateRows[0]?.total_count ?? rankedResults.length),
+      ...(facets ? { facets } : {}),
+    };
+  }
+
+  /**
+   * Counts matching assets per bridge provider and source chain, mirroring
+   * the filter dimensions already supported by the asset search index.
+   */
+  private buildAssetFacets(assetResults: SearchResult[]): AssetSearchFacets {
+    const bridgeProviderCounts = new Map<string, number>();
+    const sourceChainCounts = new Map<string, number>();
+
+    for (const result of assetResults) {
+      const bridgeProvider = result.metadata.bridgeProvider;
+      if (typeof bridgeProvider === "string" && bridgeProvider) {
+        bridgeProviderCounts.set(bridgeProvider, (bridgeProviderCounts.get(bridgeProvider) ?? 0) + 1);
+      }
+
+      const sourceChain = result.metadata.sourceChain;
+      if (typeof sourceChain === "string" && sourceChain) {
+        sourceChainCounts.set(sourceChain, (sourceChainCounts.get(sourceChain) ?? 0) + 1);
+      }
+    }
+
+    const toSortedCounts = (counts: Map<string, number>): FacetValueCount[] =>
+      Array.from(counts.entries())
+        .map(([value, count]) => ({ value, count }))
+        .sort((left, right) => right.count - left.count);
+
+    return {
+      bridgeProvider: toSortedCounts(bridgeProviderCounts),
+      sourceChain: toSortedCounts(sourceChainCounts),
     };
   }
 
@@ -138,7 +203,8 @@ export class SearchService {
     let query = this.db("search_analytics")
       .select("query", "time")
       .orderBy("time", "desc")
-      .limit(limit * 5);
+      .limit(limit * 5)
+      .timeout(QUERY_TIMEOUT_MS);
 
     if (userId) {
       query = query.where("user_id", userId);
@@ -166,13 +232,15 @@ export class SearchService {
     resultsCount = 0,
     filters: Record<string, unknown> = {}
   ): Promise<void> {
-    await this.db("search_analytics").insert({
-      query,
-      user_id: userId ?? null,
-      results_count: resultsCount,
-      filters: JSON.stringify(filters),
-      time: new Date(),
-    });
+    await this.db("search_analytics")
+      .insert({
+        query,
+        user_id: userId ?? null,
+        results_count: resultsCount,
+        filters: JSON.stringify(filters),
+        time: new Date(),
+      })
+      .timeout(QUERY_TIMEOUT_MS);
   }
 
   async trackResultClick(query: string, resultId: string, userId?: string): Promise<void> {
@@ -219,7 +287,8 @@ export class SearchService {
     const metadataRows = await this.db("search_index_metadata")
       .select("*")
       .whereIn("entity_type", INDEX_ENTITY_TYPES)
-      .orderBy("entity_type", "asc");
+      .orderBy("entity_type", "asc")
+      .timeout(QUERY_TIMEOUT_MS);
 
     return metadataRows.map((row) => ({
       entityType: String(row.entity_type),
@@ -386,32 +455,52 @@ export class SearchService {
       .filter((row) => !row.is_active)
       .map((row) => `asset:${row.id}`);
 
+    const activeAssetIds = rows.filter((row) => row.is_active).map((row) => row.id);
+    const tagRows = activeAssetIds.length
+      ? await this.db("tags")
+          .join("asset_tags", "tags.id", "asset_tags.tag_id")
+          .whereIn("asset_tags.asset_id", activeAssetIds)
+          .select("asset_tags.asset_id", "tags.name")
+      : [];
+
+    const tagsByAssetId = new Map<string, string[]>();
+    for (const tr of tagRows) {
+      const arr = tagsByAssetId.get(tr.asset_id) ?? [];
+      arr.push(tr.name);
+      tagsByAssetId.set(tr.asset_id, arr);
+    }
+
     const documents = rows
       .filter((row) => row.is_active)
-      .map<SearchIndexDocumentInput>((row) => ({
-        documentKey: `asset:${row.id}`,
-        entityType: "asset",
-        entityId: String(row.id),
-        title: String(row.symbol),
-        subtitle: [row.name, row.bridge_provider, row.source_chain].filter(Boolean).join(" · "),
-        body: [row.name, row.asset_type, row.bridge_provider, row.source_chain].filter(Boolean).join(" "),
-        searchTokens: this.buildSearchTokens(
-          String(row.symbol),
-          row.name ? String(row.name) : "",
-          row.bridge_provider ? String(row.bridge_provider) : "",
-          row.source_chain ? String(row.source_chain) : ""
-        ),
-        metadata: {
-          symbol: row.symbol,
-          name: row.name,
-          bridgeProvider: row.bridge_provider,
-          sourceChain: row.source_chain,
-          href: `/assets/${row.symbol}`,
-        },
-        rankWeight: 120,
-        visibility: "public",
-        sourceUpdatedAt: new Date(row.updated_at ?? row.created_at ?? Date.now()),
-      }));
+      .map<SearchIndexDocumentInput>((row) => {
+        const tags = tagsByAssetId.get(row.id) ?? [];
+        return {
+          documentKey: `asset:${row.id}`,
+          entityType: "asset",
+          entityId: String(row.id),
+          title: String(row.symbol),
+          subtitle: [row.name, row.bridge_provider, row.source_chain, tags.length ? tags.join(", ") : ""].filter(Boolean).join(" · "),
+          body: [row.name, row.asset_type, row.bridge_provider, row.source_chain, ...tags].filter(Boolean).join(" "),
+          searchTokens: this.buildSearchTokens(
+            String(row.symbol),
+            row.name ? String(row.name) : "",
+            row.bridge_provider ? String(row.bridge_provider) : "",
+            row.source_chain ? String(row.source_chain) : "",
+            ...tags
+          ),
+          metadata: {
+            symbol: row.symbol,
+            name: row.name,
+            bridgeProvider: row.bridge_provider,
+            sourceChain: row.source_chain,
+            href: `/assets/${row.symbol}`,
+            tags,
+          },
+          rankWeight: 120,
+          visibility: "public",
+          sourceUpdatedAt: new Date(row.updated_at ?? row.created_at ?? Date.now()),
+        };
+      });
 
     return { documents, deleteDocumentKeys };
   }
@@ -608,10 +697,13 @@ export class SearchService {
     filters: Record<string, unknown> = {},
     requestedLimit = 20
   ): Promise<SearchDocumentRecord[]> {
-    const scanLimit = Math.min(Math.max(requestedLimit * 6, 30), 250);
+    const scanLimit = Math.min(
+      Math.max(requestedLimit * 6, 30),
+      MAX_SEARCH_OFFSET + MAX_SEARCH_LIMIT
+    );
 
     let query = this.db("search_documents")
-      .select("*")
+      .select("*", this.db.raw("COUNT(*) OVER() AS total_count"))
       .where({ visibility: "public" });
 
     if (type) {
@@ -626,6 +718,12 @@ export class SearchService {
     }
     if (filters.priority) {
       query = query.andWhereRaw("metadata::text ILIKE ?", [`%"priority":"${String(filters.priority)}"%`]);
+    }
+    if (filters.tag) {
+      query = query.andWhereRaw("metadata->'tags' @> ?::jsonb", [JSON.stringify([filters.tag])]);
+    }
+    if (filters.tags && Array.isArray(filters.tags)) {
+      query = query.andWhereRaw("metadata->'tags' @> ?::jsonb", [JSON.stringify(filters.tags)]);
     }
 
     query = query.andWhere(function searchMatcher() {
@@ -643,6 +741,21 @@ export class SearchService {
     });
 
     return query.limit(scanLimit);
+  }
+
+  private normalizePaginationValue(
+    value: number | undefined,
+    defaultValue: number,
+    maximum: number,
+    field: "limit" | "offset",
+    allowZero = false
+  ): number {
+    if (value === undefined) return defaultValue;
+    const minimum = allowZero ? 0 : 1;
+    if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+      throw new RangeError(`${field} must be an integer between ${minimum} and ${maximum}`);
+    }
+    return value;
   }
 
   private mapRowToResult(row: SearchDocumentRecord, searchTerms: string[]): SearchResult {
